@@ -86,7 +86,7 @@ The idea is simple: while the utility is active, it sends a discreet pulse befor
 
 - A notification area icon next to the Windows clock and a compact OLED black window. Audio tests, main actions, and advanced settings are grouped separately. Fonts and controls scale with each monitor’s DPI for sharp rendering on high-resolution displays; visual validation on a real 4K monitor is still pending.
 - A fixed audio output: changing the Windows default output to Bluetooth headphones does not change where the pulse goes.
-- A three-second audible test tone (440 Hz at 5% digital level), a test of the configured pulse, pause, a configurable normal interval, and automatic protection capped at five minutes with headphones, session lock, or an off/dim screen.
+- A three-second audible test tone (440 Hz at 5% digital level), a test of the configured pulse, pause, a configurable interval with audio, and a five-minute maximum at rest, with headphones, session lock, or an off/dim screen.
 - Additional settings for estimated standby time, pulse duration, frequency, and digital level.
 - Optional startup when the current user signs in to Windows, without an installer or administrator rights.
 - Retry audio failures every 5 seconds and request an immediate pulse when Windows resumes; pulses are never redirected automatically to another output.
@@ -98,7 +98,7 @@ The initial target setup is **Windows 11 x64 → USB → SMSL SU-1 → RCA → K
 
 ## Download and test
 
-1. Open [Releases](https://github.com/reiterstahl/krk-wakeup/releases), download **`krk-wakeup-v0.4.2-windows-x64.zip`** from **v0.4.2**, and extract its contents to a stable folder. It includes `krk-wakeup.exe`, the license, and documentation. Development builds remain available in [Windows build](https://github.com/reiterstahl/krk-wakeup/actions/workflows/windows.yml).
+1. Open [Releases](https://github.com/reiterstahl/krk-wakeup/releases), download **`krk-wakeup-v0.4.2-windows-x64.zip`** from **v0.4.2**, and extract its contents to a stable folder. It includes `krk-wakeup.exe`, the license, and documentation. v0.5.0 is not published yet: download it as `krk-wakeup-windows-x64` from the latest run of [Windows build](https://github.com/reiterstahl/krk-wakeup/actions/workflows/windows.yml).
 2. If an older version is running, choose **Salir** (Exit) from its notification area menu before replacing the `.exe`. Your settings will remain in place. Run the new version manually once: if startup was enabled, it will update the registered path to this executable.
 3. Open the app and select the playback output corresponding to the **SMSL SU-1**. You can compare its name with **Settings → System → Sound** in Windows.
 4. Set the GoAux speakers to a comfortable volume, then click **Probar tono** (Test tone). It plays for three seconds at 440 Hz and 5% digital level only through the selected output, even if the app is paused. Confirm that you hear it on the GoAux and nowhere else. Next, click **Probar pulso** (Test pulse): it uses the configured automatic signal, initially **80 Hz**, **3000 ms**, and **1%** digital level, with a 15:00 interval with audio and a 25:00 estimated standby. Change these values under **Más ajustes** (More settings) if the signal is annoying or fails to prevent standby.
@@ -133,11 +133,11 @@ Right-click the notification area icon and choose **Activar diagnóstico** (Enab
 | `keepalive_state`, `keepalive_tone`, `keepalive_played_ms`, `keepalive_digital_level_pct`, `keepalive_path_gain`, `keepalive_underruns` | Continuous-signal state, whether the tone is playing, audio Windows consumed, digital level after compensation, Windows volume gain, and dropouts. `weak=1` on `pulse_ok` means a pulse below the requested level. |
 | `heartbeat` | A 30-second summary of audio, screen state, effective interval, and worker state. |
 
-The window shows **Audio observado hace mm:ss** (Audio observed mm:ss ago). The saved output’s meter is sampled every 100 ms without opening a playback stream or recording audio. History starts when the app opens and resets when the selected output changes. With the continuous signal on, the counter stays near 00:00: the meter is seeing that signal.
+The window shows **Audio de otras apps hace mm:ss** (Audio from other apps mm:ss ago) and how often a pulse goes out at that moment. Meters are sampled every 100 ms without recording audio. History starts when the app opens and resets when the selected output changes.
 
 There are limits: the [Windows meter](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudiometerinformation) operates before endpoint volume/mute, and software meters cannot observe exclusive streams. Each [reading covers one device period](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nf-endpointvolume-iaudiometerinformation-getpeakvalue), so sampling can miss brief sounds. Unknown or stale observations are not reported as confirmed silence. `pulse_ok` also cannot prove analog output over RCA or that the speakers reset their timer.
 
-Reports store timing, state, and level metadata, not audio, computer names, executable paths, or device identifiers. For this trial, keep your normal interval and enable diagnostics: the report should show `protection=1` and `effective_interval_s=300` when using headphones or locking Windows (or your shorter interval). Manually turn the KRK speakers on before testing if they are already in standby. If standby recurs, keep that run’s report and note the approximate time.
+Reports store timing, state, and level metadata, not audio, computer names, executable paths, or device identifiers. For this trial, keep your interval and enable diagnostics: the report should show `protection=1` and `effective_interval_s=300` when using headphones or locking Windows (or your shorter interval). Manually turn the KRK speakers on before testing if they are already in standby. If standby recurs, keep that run’s report and note the approximate time.
 
 ## Reliability review
 

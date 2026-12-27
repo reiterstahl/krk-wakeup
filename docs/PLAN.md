@@ -44,8 +44,8 @@ Windows identifica el DAC, no los parlantes conectados por RCA. La aplicación p
 | Campo | Valor inicial | Función |
 | --- | --- | --- |
 | Reposo estimado de los parlantes | 15 minutos, editable | Referencia para comparar con el intervalo de envío; no modifica el temporizador interno de los GoAux. |
-| Intervalo normal | 5 minutos, editable | Plazo base con pantalla encendida, desbloqueada y DAC predeterminado; el audio útil puede aplazarlo. |
-| Protección automática | Máximo 5 minutos | Se aplica a otra salida predeterminada, bloqueo, pantalla apagada/atenuada o datos desconocidos, sin aplazamiento por el medidor. |
+| Intervalo con audio | 15 minutos, editable | Plazo mientras otra app suena por el DAC, con pantalla encendida, sesión desbloqueada y DAC predeterminado. |
+| Protección automática | Máximo 5 minutos | Se aplica en reposo (2 minutos sin audio de otras apps), con otra salida predeterminada, bloqueo, pantalla apagada/atenuada o datos desconocidos. |
 | Duración de la señal | Ajustable, pendiente de calibración | Tiempo durante el cual se reproduce cada pulso. |
 
 Permitir introducir minutos y segundos. Guardar los valores por usuario y mostrar el tiempo hasta el siguiente pulso. Los cambios de intervalo reinician la cuenta desde su aplicación, sin generar una ráfaga de pulsos pendientes. El botón «Probar señal» envía un único pulso y, si el envío termina correctamente mientras la utilidad está activa, reinicia la cuenta del siguiente pulso.
