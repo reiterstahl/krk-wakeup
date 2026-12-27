@@ -84,8 +84,7 @@ inline void OptOutOfDucking(IAudioClient* client) {
     if (SUCCEEDED(control.As(&control2))) control2->SetDuckingPreference(TRUE);
 }
 
-// True when some stream is already playing on this output, which means the
-// audio engine and the DAC behind it are running.
+// True when some stream is open on this output. That stream may be silent.
 inline bool HasActiveSession(IMMDevice* device) {
     ComPtr<IAudioSessionManager2> manager;
     if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,

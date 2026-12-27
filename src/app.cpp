@@ -3,6 +3,7 @@
 #include "audio_process.hpp"
 #include "diagnostics.hpp"
 #include "keep_alive.hpp"
+#include "process_priority.hpp"
 #include "pulse_worker.hpp"
 
 #include <windows.h>
@@ -61,6 +62,7 @@ constexpr int kActivity = 114;
 constexpr int kKeepAlive = 115;
 constexpr int kKeepFrequency = 116;
 constexpr int kKeepLevel = 117;
+constexpr int kIncident = 118;
 constexpr int kMenuOpen = 201;
 constexpr int kMenuToggle = 202;
 constexpr int kMenuTest = 203;
@@ -68,6 +70,8 @@ constexpr int kMenuExit = 204;
 constexpr int kMenuTone = 205;
 constexpr int kMenuLog = 206;
 constexpr int kMenuDiagnostics = 207;
+constexpr int kMenuIncident = 208;
+constexpr unsigned kSettingsVersion = 5;
 
 struct Endpoint {
     std::wstring id;
@@ -96,6 +100,7 @@ KeepAliveState g_lastKeepAliveState = KeepAliveState::Off;
 bool g_sessionNotifications = false;
 HPOWERNOTIFY g_displayNotification = nullptr;
 bool g_systemSuspended = false;
+ULONGLONG g_suspendedAwakeTime = 0;
 uint64_t g_lastActivityReport = 0;
 AudioActivityState g_lastActivityState = AudioActivityState::Disabled;
 bool g_stallReported = false;
@@ -148,6 +153,7 @@ void ApplyKeepAlive() {
     config.frequencyHz = g_config.keepAliveFrequencyHz;
     config.levelPercent = g_config.keepAliveLevelPercent;
     config.compensateVolume = g_config.compensateVolume;
+    if (g_activity) config.program = g_activity->Program();
     g_keepAlive->Configure(config);
 }
 
@@ -221,7 +227,11 @@ void LoadConfig() {
     g_config.diagnostics = ReadNumber(L"Diagnostics", 0, 0, 1) == 1;
     g_config.keepAlive = ReadNumber(L"KeepAlive", 1, 0, 1) == 1;
     g_config.keepAliveFrequencyHz = ReadNumber(L"KeepAliveFrequencyHz", 20, 10, 15000);
-    g_config.keepAliveLevelPercent = ReadNumber(L"KeepAliveLevelPercent", 0, 0, 10);
+    g_config.keepAliveLevelPercent = ReadNumber(L"KeepAliveLevelPercent", 2, 0, 10);
+    // Until v0.4.2 the tone also played under music, and 0 % was the default to
+    // avoid that. It now plays only while the speakers rest, where it is needed.
+    if (ReadNumber(L"SettingsVersion", 0, 0, 1000) < kSettingsVersion &&
+        g_config.keepAliveLevelPercent == 0) g_config.keepAliveLevelPercent = 2;
     g_config.compensateVolume = ReadNumber(L"CompensateVolume", 1, 0, 1) == 1;
 }
 
@@ -230,7 +240,8 @@ bool SaveConfig() {
         return WritePrivateProfileStringW(L"Settings", key, value.c_str(),
                                           g_settingsPath.c_str()) != 0;
     };
-    return write(L"EndpointId", g_config.endpointId) &&
+    return write(L"SettingsVersion", std::to_wstring(kSettingsVersion)) &&
+           write(L"EndpointId", g_config.endpointId) &&
            write(L"IdleSeconds", std::to_wstring(g_config.idleSeconds)) &&
            write(L"IntervalSeconds", std::to_wstring(g_config.intervalSeconds)) &&
            write(L"DurationMs", std::to_wstring(g_config.durationMs)) &&
@@ -405,12 +416,12 @@ bool SaveFromWindow(bool manualTestFollows = false) {
     }
     if (!ParseUnsigned(ReadText(GetDlgItem(g_window, kKeepFrequency)), candidate.keepAliveFrequencyHz) ||
         candidate.keepAliveFrequencyHz < 10 || candidate.keepAliveFrequencyHz > 15000) {
-        ShowInputError(L"La frecuencia continua debe estar entre 10 y 15000 Hz.");
+        ShowInputError(L"La frecuencia del tono debe estar entre 10 y 15000 Hz.");
         return false;
     }
     if (!ParseUnsigned(ReadText(GetDlgItem(g_window, kKeepLevel)), candidate.keepAliveLevelPercent) ||
         candidate.keepAliveLevelPercent > 10) {
-        ShowInputError(L"El nivel continuo debe estar entre 0 % y 10 %. Con 0 solo se mantiene abierto el DAC.");
+        ShowInputError(L"El nivel del tono debe estar entre 0 % y 10 %. Con 0 solo se mantiene abierto el DAC.");
         return false;
     }
     candidate.keepAlive = g_uiKeepAlive;
@@ -432,7 +443,7 @@ bool SaveFromWindow(bool manualTestFollows = false) {
     g_worker->Configure(g_config, manualTestFollows);
     ApplyKeepAlive();
     InvalidateRect(g_window, nullptr, FALSE);
-    if (candidate.intervalSeconds >= candidate.idleSeconds)
+    if (PulseSchedule::EffectiveInterval(candidate.intervalSeconds, true) >= candidate.idleSeconds)
         MessageBoxW(g_window, L"El intervalo iguala o supera el reposo estimado. Los parlantes podrían apagarse antes del siguiente pulso.",
                     L"KRK Wakeup", MB_OK | MB_ICONWARNING);
     return true;
@@ -481,10 +492,13 @@ std::string ActivitySummary(const AudioActivitySnapshot& audio, uint64_t tick) {
         " hr=" + error + " coverage=" + coverage + " sample_peak=" + std::to_string(audio.peak) +
         " last_audio_utc=" + (audio.hasLastActivity ? audio.lastActivityUtc : "unknown") +
         " last_audio_age_ms=" + (audio.hasLastActivity ? std::to_string(tick - audio.lastActivityTickMs) : "unknown") +
-        " qualifying_audio_utc=" + (audio.hasQualifyingActivity ? audio.lastQualifyingActivityUtc : "unknown") +
+        " program_known=" + std::to_string(audio.programKnown) +
+        " program_sessions=" + std::to_string(audio.programSessions) +
+        " program_peak_pct=" + std::to_string(audio.programPeak * 100) +
+        " program_audible_age_ms=" + (audio.lastAudibleTickMs ? std::to_string(tick - audio.lastAudibleTickMs) : "never") +
+        " program_useful_age_ms=" + (audio.lastUsefulTickMs ? std::to_string(tick - audio.lastUsefulTickMs) : "never") +
         " default_output_known=" + std::to_string(audio.defaultOutputKnown) +
         " selected_is_default=" + std::to_string(audio.selectedIsDefault) +
-        " qualifying_level_pct=" + std::to_string(audio.qualifyingLevelPercent) +
         " poll_age_ms=" + (audio.lastPollTickMs ? std::to_string(tick - audio.lastPollTickMs) : "unknown") +
         " progress_age_ms=" + (audio.lastProgressTickMs ? std::to_string(tick - audio.lastProgressTickMs) : "unknown") +
         " attempt_age_ms=" + (audio.attemptStartedTickMs ? std::to_string(tick - audio.attemptStartedTickMs) : "unknown") +
@@ -500,6 +514,7 @@ std::string KeepAliveSummary(const KeepAliveSnapshot& keep, uint64_t tick) {
         " keepalive_hr=" + error +
         " keepalive_running_ms=" + (running ? std::to_string(tick - keep.runningSinceTickMs) : "0") +
         " keepalive_played_ms=" + (keep.playedKnown ? std::to_string(keep.playedMs) : "unknown") +
+        " keepalive_tone=" + std::to_string(keep.toneWanted) +
         " keepalive_digital_level_pct=" + std::to_string(keep.digitalLevel * 100) +
         " keepalive_path_gain=" + (keep.pathGainKnown ? std::to_string(keep.pathGain) : "unknown") +
         " keepalive_limited=" + std::to_string(keep.limited) +
@@ -515,7 +530,9 @@ std::wstring KeepAliveText(const KeepAliveSnapshot& keep) {
     if (!g_config.enabled) return L"Señal continua: en pausa";
     switch (keep.state) {
     case KeepAliveState::Running: {
-        std::wstring text = L"Señal continua: activa · " + std::to_wstring(keep.frequencyHz) + L" Hz · " +
+        if (keep.levelPercent == 0) return L"Señal continua: sin tono (nivel 0 %)";
+        if (!keep.toneWanted) return L"Señal continua: sin tono, hay audio sonando";
+        std::wstring text = L"Señal continua: tono de " + std::to_wstring(keep.frequencyHz) + L" Hz al " +
             std::to_wstring(keep.levelPercent) + L" %";
         if (keep.limited) text += L" · sube el volumen de Windows";
         return text;
@@ -542,20 +559,22 @@ void UpdateStatus() {
     const auto audio = g_activity ? g_activity->Snapshot() : AudioActivitySnapshot{};
     const uint64_t tick = GetTickCount64();
     std::wstring activity;
-    if (g_config.endpointId.empty()) activity = L"Audio observado: selecciona una salida";
+    if (g_config.endpointId.empty()) activity = L"Audio de otras apps: selecciona una salida";
     else if (audio.state == AudioActivityState::Unavailable) activity = L"Monitor de audio: salida no disponible";
     else if (audio.state == AudioActivityState::Unknown) activity =
         std::strcmp(audio.stage, "activity_stalled") == 0 ? L"Monitor de audio sin respuesta" : L"Monitor de audio: esperando una lectura";
-    else if (audio.hasLastActivity) {
-        const unsigned age = static_cast<unsigned>(std::min<uint64_t>((tick - audio.lastActivityTickMs) / 1000, 999999));
-        activity = L"Audio observado hace " + FormatTime(age);
-        if (audio.endpointMuteKnown && audio.endpointMuted) activity += L" · silenciado";
-    } else activity = L"Audio observado: aún sin señal detectada";
-    if (status.protectionRequired) activity += L" · protección: " + FormatTime(status.effectiveIntervalSeconds);
+    else if (audio.endpointMuteKnown && audio.endpointMuted) activity = L"Salida silenciada en Windows";
+    else if (audio.lastAudibleTickMs) {
+        const uint64_t age = tick > audio.lastAudibleTickMs ? (tick - audio.lastAudibleTickMs) / 1000 : 0;
+        activity = age < 3 ? std::wstring(L"Audio de otras apps: sonando")
+            : L"Audio de otras apps hace " + FormatTime(static_cast<unsigned>(std::min<uint64_t>(age, 999999)));
+    } else activity = L"Audio de otras apps: ninguno";
+    if (!g_config.endpointId.empty())
+        activity += L" · pulso cada " + FormatTime(status.effectiveIntervalSeconds);
     SetWindowTextW(GetDlgItem(g_window, kActivity), activity.c_str());
     if (audio.state != g_lastActivityState || keep.state != g_lastKeepAliveState ||
         tick - g_lastActivityReport >= 10000) {
-        LogEvent("endpoint_observation", ActivitySummary(audio, tick) + " " + KeepAliveSummary(keep, tick));
+        LogSample("endpoint_observation", ActivitySummary(audio, tick) + " " + KeepAliveSummary(keep, tick));
         g_lastKeepAliveState = keep.state;
         g_lastActivityState = audio.state;
         g_lastActivityReport = tick;
@@ -573,6 +592,7 @@ void UpdateStatus() {
             " busy=" + std::to_string(status.busy) + " suspended=" + std::to_string(status.suspended) +
             " display_state=" + std::to_string(status.displayState) +
             " protection=" + std::to_string(status.protectionRequired) +
+            " resting=" + std::to_string(status.resting) +
             " effective_interval_s=" + std::to_string(status.effectiveIntervalSeconds) +
             " next_in_s=" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(status.next - now).count()) +
             " last_pulse_utc=" + (status.hasSuccess ? status.lastSuccessUtc : "unknown") +
@@ -619,6 +639,38 @@ void ToggleDiagnostics() {
     }
 }
 
+// The speakers turned off: keep what led to it before it is forgotten.
+void ReportIncident() {
+    const uint64_t tick = GetTickCount64();
+    std::string details = ConfigSummary(g_config);
+    if (g_activity) details += " " + ActivitySummary(g_activity->Snapshot(), tick);
+    if (g_keepAlive) details += " " + KeepAliveSummary(g_keepAlive->Snapshot(), tick);
+    const std::wstring path = SaveIncident(details);
+    if (path.empty()) {
+        ShowInputError(L"No se pudo guardar el registro del apagado.");
+        return;
+    }
+    const std::wstring arguments = L"/select,\"" + path + L"\"";
+    ShellExecuteW(g_window, L"open", L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+ULONGLONG AwakeTime() {
+    // Does not advance while the computer sleeps. In units of 100 ns.
+    ULONGLONG time = 0;
+    QueryUnbiasedInterruptTime(&time);
+    return time;
+}
+
+void ResumeAudio() {
+    g_systemSuspended = false;
+    if (g_activity) {
+        g_activity->Configure(g_config.endpointId, !g_config.endpointId.empty(), g_config.levelPercent);
+        g_activity->Resume();
+    }
+    if (g_worker) g_worker->Resume();
+    if (g_keepAlive) g_keepAlive->Resume();
+}
+
 void ToggleEnabled() {
     if (g_config.endpointId.empty()) {
         ShowSettings();
@@ -641,6 +693,7 @@ void ShowTrayMenu() {
                 g_config.enabled ? L"Pausar" : L"Activar");
     AppendMenuW(menu, MF_OWNERDRAW, kMenuTone, L"Probar tono");
     AppendMenuW(menu, MF_OWNERDRAW, kMenuTest, L"Probar pulso");
+    AppendMenuW(menu, MF_OWNERDRAW, kMenuIncident, L"Se apagaron: guardar registro");
     AppendMenuW(menu, MF_OWNERDRAW, kMenuDiagnostics,
                 g_config.diagnostics ? L"Desactivar diagnóstico" : L"Activar diagnóstico");
     AppendMenuW(menu, MF_OWNERDRAW, kMenuLog, L"Abrir registros");
@@ -703,9 +756,9 @@ void PaintWindow(HWND window) {
     FillRect(dc, &dotRect, dot);
     DeleteObject(dot);
     label(L"SALIDA DE AUDIO", {18, 153, 402, 173}, g_fontSmall, muted);
-    label(L"INTERVALO NORMAL", {18, 218, 284, 251}, g_fontSmall, muted);
+    label(L"INTERVALO CON AUDIO", {18, 218, 284, 251}, g_fontSmall, muted);
     panel({293, 218, 402, 252}, RGB(19, 22, 23), 9);
-    label(L"PRUEBAS DE AUDIO", {18, 255, 402, 276}, g_fontSmall, muted);
+    label(L"PRUEBAS Y REGISTRO", {18, 255, 402, 276}, g_fontSmall, muted);
 
     if (g_expanded) {
         HPEN line = CreatePen(PS_SOLID, std::max(1, Scale(1)), hairline);
@@ -720,8 +773,8 @@ void PaintWindow(HWND window) {
         label(L"Frecuencia del pulso (Hz)", {18, 522, 285, 554}, g_fontBody, text);
         label(L"Nivel del pulso (%)", {18, 560, 285, 592}, g_fontBody, text);
         label(L"Señal continua", {18, 598, 300, 630}, g_fontBody, text);
-        label(L"Frecuencia continua (Hz)", {18, 636, 285, 668}, g_fontBody, text);
-        label(L"Nivel continuo (%)", {18, 674, 285, 706}, g_fontBody, text);
+        label(L"Frecuencia del tono (Hz)", {18, 636, 285, 668}, g_fontBody, text);
+        label(L"Nivel del tono (%)", {18, 674, 285, 706}, g_fontBody, text);
         label(L"Iniciar con Windows", {18, 714, 300, 746}, g_fontBody, text);
         for (int top : {446, 484, 522, 560, 636, 674})
             panel({293, top, 402, top + 32}, RGB(19, 22, 23), 9);
@@ -878,9 +931,11 @@ void BuildWindow() {
     AddControl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP,
                301, 225, 94, 22, kInterval);
     AddControl(L"BUTTON", L"Probar tono", BS_OWNERDRAW | WS_TABSTOP,
-               18, 280, 186, 38, kTone);
+               18, 280, 122, 38, kTone);
     AddControl(L"BUTTON", L"Probar pulso", BS_OWNERDRAW | WS_TABSTOP,
-               216, 280, 186, 38, kTest);
+               149, 280, 122, 38, kTest);
+    AddControl(L"BUTTON", L"Se apagaron", BS_OWNERDRAW | WS_TABSTOP,
+               280, 280, 122, 38, kIncident);
     AddControl(L"BUTTON", L"Guardar", BS_OWNERDRAW | WS_TABSTOP,
                18, 330, 186, 38, kSave);
     AddControl(L"BUTTON", L"Más ajustes", BS_OWNERDRAW | WS_TABSTOP,
@@ -901,7 +956,7 @@ void BuildWindow() {
                301, 679, 94, 22, kKeepLevel);
     AddControl(L"BUTTON", L"No", BS_OWNERDRAW | WS_TABSTOP,
                342, 714, 60, 32, kStartup);
-    AddControl(L"STATIC", L"Audio observado: esperando lectura", SS_LEFT | SS_ENDELLIPSIS,
+    AddControl(L"STATIC", L"Audio de otras apps: esperando lectura", SS_LEFT | SS_ENDELLIPSIS,
                18, 380, 384, 20, kActivity);
     UpdateFields();
     SetExpanded(false);
@@ -974,6 +1029,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARA
         if (wparam == PBT_APMSUSPEND) {
             LogEvent("power_suspend");
             g_systemSuspended = true;
+            g_suspendedAwakeTime = AwakeTime();
             if (g_worker) g_worker->Suspend();
             if (g_keepAlive) g_keepAlive->Suspend();
             if (g_activity) g_activity->Configure(g_config.endpointId, false, g_config.levelPercent);
@@ -989,13 +1045,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARA
         }
         if (wparam == PBT_APMRESUMEAUTOMATIC) {
             LogEvent("power_resume");
-            g_systemSuspended = false;
-            if (g_activity) {
-                g_activity->Configure(g_config.endpointId, !g_config.endpointId.empty(), g_config.levelPercent);
-                g_activity->Resume();
-            }
-            if (g_worker) g_worker->Resume();
-            if (g_keepAlive) g_keepAlive->Resume();
+            ResumeAudio();
         }
         return TRUE;
     case WM_WTSSESSION_CHANGE:
@@ -1017,7 +1067,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARA
         SetTimer(window, kTimerId, 1000, nullptr);
         return 0;
     case WM_TIMER:
-        if (wparam == kTimerId) UpdateStatus();
+        if (wparam != kTimerId) return 0;
+        // Windows announced a suspension that did not happen, or its end was
+        // not reported. Fifteen seconds awake are proof enough.
+        if (g_systemSuspended && AwakeTime() - g_suspendedAwakeTime >= 150000000ULL) {
+            LogEvent("resume_watchdog");
+            ResumeAudio();
+        }
+        UpdateStatus();
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
@@ -1045,6 +1102,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARA
             if (g_config.endpointId.empty()) ShowSettings();
             else g_worker->Test(PulseWorker::TestKind::Tone);
             return 0;
+        case kIncident:
+        case kMenuIncident: ReportIncident(); return 0;
         case kMenuDiagnostics: ToggleDiagnostics(); return 0;
         case kMenuLog: {
             const auto folder = DiagnosticsDirectory();
@@ -1084,6 +1143,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam, LPARA
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
+    DisablePowerThrottling();
     int helperExit = 0;
     if (RunAudioHelperIfRequested(commandLine, helperExit)) return helperExit;
     HANDLE instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\KRKWakeupSingleInstance");
@@ -1110,6 +1170,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
     const bool diagnosticsInitFailed = !SetDiagnosticsEnabled(g_config.diagnostics);
     if (diagnosticsInitFailed) g_config.diagnostics = false;
     LogEvent("app_start", "version=" KRK_WAKEUP_VERSION);
+    // Keep the migrated value, so that choosing 0 % from now on is respected.
+    if (!g_config.endpointId.empty() && ReadNumber(L"SettingsVersion", 0, 0, 1000) < kSettingsVersion)
+        LogEvent("settings_migrated", "saved=" + std::to_string(SaveConfig()));
     if (g_config.startup) SetStartup(true);
     g_dpi = GetDpiForSystem();
     CreateUiFonts();

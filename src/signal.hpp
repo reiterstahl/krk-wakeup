@@ -12,11 +12,11 @@
 namespace Signal {
 constexpr double kTau = 6.2831853071795864769;
 
-// A DAC that has no stream open stops receiving data and mutes its output.
-// When a stream starts it needs time to lock and unmute, and it swallows the
-// audio sent meanwhile. A pulse sent to an idle output therefore waits behind
-// this much inaudible lead-in.
-constexpr unsigned kColdLeadInMs = 1500;
+// A DAC with nothing to play mutes its output. When data arrives it needs time
+// to lock and unmute, and it swallows the audio sent meanwhile. Every pulse
+// therefore waits behind this much inaudible lead-in. An open stream is not
+// proof that the DAC is awake: that stream may be carrying silence.
+constexpr unsigned kLeadInMs = 1500;
 // Inaudible tail so the fade-out is fully played before the stream stops.
 constexpr unsigned kTailMs = 250;
 constexpr unsigned kFadeMs = 30;
@@ -30,10 +30,10 @@ constexpr unsigned kContinuousLeadInMs = 2000;
 constexpr unsigned kContinuousReleaseMs = 300;
 
 // Windows applies the endpoint (and session) volume after our samples. The
-// compensation raises the digital level by at most this factor, so a sudden
-// volume increase can never expose more than ten times the requested level
-// during the few milliseconds it takes to react.
-constexpr double kMaxBoost = 10.0;
+// compensation raises the digital level by at most this factor, which covers a
+// Windows volume of about 15 %. It is also the most that a sudden volume
+// increase can expose during the fraction of a second it takes to react.
+constexpr double kMaxBoost = 30.0;
 // Headroom for other applications mixed into the same shared output.
 constexpr double kMaxDigitalLevel = 0.5;
 // Roughly one 16-bit step: keeps a DAC from treating the stream as digital
@@ -79,8 +79,8 @@ inline uint64_t FramesFor(unsigned milliseconds, unsigned sampleRate) {
     return static_cast<uint64_t>(milliseconds) * sampleRate / 1000;
 }
 
-inline double Dither(uint64_t position) {
-    return (position & 1) ? kDitherLevel : -kDitherLevel;
+inline double Dither(uint64_t position, double level = kDitherLevel) {
+    return (position & 1) ? level : -level;
 }
 
 inline double DecibelsToLinear(double decibels) {
@@ -110,7 +110,13 @@ inline bool CompensationLimited(double targetLevel, bool compensate, bool pathGa
         std::min(targetLevel * kMaxBoost, kMaxDigitalLevel) * 1.0001;
 }
 
-// One pulse: optional lead-in, a tone with raised-cosine edges, and a tail.
+// Dither is compensated too: at a low Windows volume a 16-bit output would
+// otherwise round it to digital silence.
+inline double DitherLevel(bool compensate, bool pathGainKnown, double pathGain) {
+    return CompensatedLevel(kDitherLevel, compensate, pathGainKnown, pathGain);
+}
+
+// One pulse: a lead-in, a tone with raised-cosine edges, and a tail.
 // Lead-in and tail carry only the inaudible dither.
 struct PulseShape {
     uint64_t leadFrames = 0;
@@ -132,9 +138,9 @@ struct PulseShape {
         return 0.5 - 0.5 * std::cos(kTau / 2.0 * static_cast<double>(edge) / fadeFrames);
     }
 
-    double Sample(uint64_t position, double level) const {
+    double Sample(uint64_t position, double level, double dither = kDitherLevel) const {
         const double envelope = Envelope(position);
-        double value = Dither(position);
+        double value = Dither(position, dither);
         if (envelope > 0.0) {
             value += level * envelope * std::sin(kTau * frequencyHz *
                 static_cast<double>(position - leadFrames) / sampleRate);
@@ -143,12 +149,11 @@ struct PulseShape {
     }
 };
 
-inline PulseShape MakePulse(unsigned sampleRate, unsigned durationMs, unsigned frequencyHz,
-                            bool coldOutput) {
+inline PulseShape MakePulse(unsigned sampleRate, unsigned durationMs, unsigned frequencyHz) {
     PulseShape shape;
     shape.sampleRate = sampleRate;
     shape.frequencyHz = frequencyHz;
-    shape.leadFrames = coldOutput ? FramesFor(kColdLeadInMs, sampleRate) : 0;
+    shape.leadFrames = FramesFor(kLeadInMs, sampleRate);
     shape.toneFrames = std::max<uint64_t>(1, FramesFor(durationMs, sampleRate));
     shape.tailFrames = FramesFor(kTailMs, sampleRate);
     shape.fadeFrames = std::max<uint64_t>(1, std::min<uint64_t>(
@@ -160,6 +165,7 @@ inline PulseShape MakePulse(unsigned sampleRate, unsigned durationMs, unsigned f
 // It starts after a silent lead-in and the level moves towards its target
 // smoothly: quickly downwards, so a volume increase in Windows is answered at
 // once, and slowly upwards. Release() fades it out without cutting the wave.
+// The gate silences the tone while other audio plays; the stream goes on.
 class ContinuousTone {
 public:
     void Configure(unsigned sampleRate, unsigned frequencyHz, unsigned leadInMs = 0) {
@@ -170,8 +176,11 @@ public:
         // Six time constants: the fade ends 52 dB down.
         release_ = 1.0 - std::exp(-6.0 / std::max<double>(1.0,
             static_cast<double>(FramesFor(kContinuousReleaseMs, sampleRate_))));
+        gateDown_ = 1.0 - std::exp(-1.0 / (0.080 * sampleRate_));
         leadFrames_ = FramesFor(leadInMs, sampleRate_);
     }
+    void SetGate(bool open) { gateTarget_ = open ? 1.0 : 0.0; }
+    void SetDither(double level) { dither_ = level; }
     void SetTarget(double level) {
         if (!releasing_) target_ = std::clamp(level, 0.0, kMaxDigitalLevel);
     }
@@ -179,12 +188,13 @@ public:
         releasing_ = true;
         target_ = 0.0;
     }
-    double Level() const { return level_; }
+    double Level() const { return level_ * gate_; }
     double Next() {
-        if (position_ < leadFrames_) return Dither(position_++);
+        if (position_ < leadFrames_) return Dither(position_++, dither_);
         level_ += (target_ - level_) *
             (releasing_ ? release_ : target_ < level_ ? down_ : up_);
-        const double value = level_ * std::sin(phase_) + Dither(position_++);
+        gate_ += (gateTarget_ - gate_) * (gateTarget_ < gate_ ? gateDown_ : up_);
+        const double value = level_ * gate_ * std::sin(phase_) + Dither(position_++, dither_);
         phase_ += step_;
         if (phase_ >= kTau) phase_ -= kTau;
         return value;
@@ -195,6 +205,10 @@ private:
     double down_ = 1.0;
     double up_ = 1.0;
     double release_ = 1.0;
+    double gateDown_ = 1.0;
+    double gate_ = 0.0;
+    double gateTarget_ = 1.0;
+    double dither_ = kDitherLevel;
     double phase_ = 0.0;
     double level_ = 0.0;
     double target_ = 0.0;

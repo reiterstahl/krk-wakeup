@@ -15,7 +15,7 @@
 namespace {
 constexpr wchar_t kHelperArgument[] = L"--audio-helper";
 constexpr uint32_t kProtocolMagic = 0x4B524B41;  // KRKA
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 constexpr size_t kMaxEndpointChars = 4096;
 constexpr DWORD kPipeBytes = 16384;
 constexpr ULONGLONG kRendererOverheadMs = 10000;
@@ -198,7 +198,7 @@ int RunHelper(HANDLE input, HANDLE output) {
     }
     Reply reply;
     reply.flags = (result.success ? 1u : 0u) | (result.unavailable ? 2u : 0u) |
-                  (result.blockedByVolume ? 4u : 0u);
+                  (result.blockedByVolume ? 4u : 0u) | (result.weak ? 8u : 0u);
     reply.error = static_cast<int32_t>(result.error);
     const std::string stage = result.stage;
     if (stage.size() < sizeof(reply.stage) && ValidStage(stage.c_str(), stage.size() + 1)) {
@@ -305,10 +305,11 @@ PulseResult RenderPulseIsolated(const std::wstring& endpointId, unsigned duratio
     if (available != sizeof(Reply)) return Failure(E_UNEXPECTED, "renderer_response_size");
     Reply reply;
     if (!ReadExactly(responseRead.Get(), &reply, sizeof(reply))) return Win32Failure("renderer_response_read");
-    if (reply.magic != kProtocolMagic || reply.version != kProtocolVersion || (reply.flags & ~7u) ||
+    if (reply.magic != kProtocolMagic || reply.version != kProtocolVersion || (reply.flags & ~15u) ||
         !ValidStage(reply.stage, sizeof(reply.stage))) return Failure(E_UNEXPECTED, "renderer_response");
     return {(reply.flags & 1u) != 0, (reply.flags & 2u) != 0,
-        static_cast<HRESULT>(reply.error), reply.stage, (reply.flags & 4u) != 0};
+        static_cast<HRESULT>(reply.error), reply.stage, (reply.flags & 4u) != 0,
+        (reply.flags & 8u) != 0};
 }
 
 bool RunAudioHelperIfRequested(PWSTR commandLine, int& exitCode) {

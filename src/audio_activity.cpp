@@ -1,5 +1,5 @@
 #include "audio_activity.hpp"
-#include "pulse_schedule.hpp"
+#include "wasapi_util.hpp"
 
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
@@ -13,6 +13,7 @@
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -32,7 +33,84 @@ std::string UtcNow() {
     return text;
 }
 
+std::wstring ImagePath(HANDLE process) {
+    std::wstring path(32768, L'\0');
+    DWORD size = static_cast<DWORD>(path.size());
+    if (!QueryFullProcessImageNameW(process, 0, path.data(), &size)) return {};
+    path.resize(size);
+    return path;
+}
+
+// This app plays from two processes, itself and the pulse helper, and both run
+// the same executable.
+bool IsOwnProcess(DWORD pid) {
+    if (pid == GetCurrentProcessId()) return true;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    const std::wstring path = ImagePath(process);
+    CloseHandle(process);
+    static const std::wstring own = ImagePath(GetCurrentProcess());
+    return !path.empty() && _wcsicmp(path.c_str(), own.c_str()) == 0;
+}
+
+// Peak meters of every other application playing on one output.
+struct ProgramMeter {
+    struct Session {
+        ComPtr<IAudioMeterInformation> peak;
+        ComPtr<ISimpleAudioVolume> volume;
+    };
+    ComPtr<IAudioSessionManager2> manager;
+    std::vector<Session> sessions;
+    uint64_t refreshedTickMs = 0;
+    bool known = false;
+
+    void Connect(IMMDevice* device) {
+        device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                         reinterpret_cast<void**>(manager.GetAddressOf()));
+    }
+
+    void Refresh() {
+        const uint64_t now = GetTickCount64();
+        if (refreshedTickMs && now - refreshedTickMs < 1000) return;
+        refreshedTickMs = now;
+        known = false;
+        sessions.clear();
+        ComPtr<IAudioSessionEnumerator> list;
+        int count = 0;
+        if (!manager || FAILED(manager->GetSessionEnumerator(&list)) ||
+            FAILED(list->GetCount(&count))) return;
+        known = true;
+        for (int index = 0; index < count; ++index) {
+            ComPtr<IAudioSessionControl> control;
+            ComPtr<IAudioSessionControl2> control2;
+            AudioSessionState state = AudioSessionStateExpired;
+            DWORD pid = 0;
+            Session session;
+            if (FAILED(list->GetSession(index, &control)) || FAILED(control->GetState(&state)) ||
+                state == AudioSessionStateExpired || FAILED(control.As(&control2)) ||
+                FAILED(control2->GetProcessId(&pid)) || IsOwnProcess(pid) ||
+                FAILED(control.As(&session.peak))) continue;
+            control.As(&session.volume);
+            sessions.push_back(std::move(session));
+        }
+    }
+
+    // Strongest session after its own and the output's volume.
+    double Read(IAudioEndpointVolume* endpoint) {
+        Refresh();
+        double highest = 0.0;
+        for (const Session& session : sessions) {
+            float peak = 0.0f;
+            if (FAILED(session.peak->GetPeakValue(&peak)) || !(peak > 0.0f)) continue;
+            const auto path = WasapiUtil::ReadPathGain(endpoint, session.volume.Get());
+            if (!path.muted) highest = std::max(highest, peak * path.gain);
+        }
+        return highest;
+    }
+};
+
 struct Meter {
+    ProgramMeter program;
     ComPtr<IMMDeviceEnumerator> enumerator;
     std::wstring selectedId;
     bool defaultOutputKnown = false;
@@ -68,6 +146,7 @@ struct Meter {
                 ? AudioMeterCoverage::SharedAndExclusive
                 : AudioMeterCoverage::SharedModeOnly;
         }
+        program.Connect(device.Get());
         // These read-only controls qualify the observation. A driver that does
         // not expose them must not prevent its peak meter from being sampled.
         device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
@@ -125,6 +204,9 @@ struct Meter {
             sample.endpointVolumeKnown = SUCCEEDED(
                 volume->GetMasterVolumeLevelScalar(&sample.endpointVolume));
         }
+        sample.programPeak = program.Read(volume.Get());
+        sample.programKnown = program.known;
+        sample.programSessions = static_cast<unsigned>(program.sessions.size());
         return S_OK;
     }
 };
@@ -141,6 +223,8 @@ struct AudioActivityMonitor::Impl {
         uint64_t revision = 0;
         std::wstring endpointId;
         AudioActivitySnapshot snapshot;
+        const std::shared_ptr<RestPolicy::ProgramAudio> program =
+            std::make_shared<RestPolicy::ProgramAudio>();
 
         void Invalidate() {
             snapshot.state = enabled ? AudioActivityState::Unknown : AudioActivityState::Disabled;
@@ -204,6 +288,7 @@ struct AudioActivityMonitor::Impl {
                     continue;
                 }
                 Meter meter;
+                RestPolicy::PresenceDetector presence;
                 const char* stage = "activity_connecting";
                 HRESULT hr = meter.Connect(endpoint, stage);
                 if (FAILED(hr)) {
@@ -226,17 +311,8 @@ struct AudioActivityMonitor::Impl {
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         if (stop || revision != current) break;
-                        sample.hasQualifyingActivity = snapshot.hasQualifyingActivity;
-                        sample.lastQualifyingActivityTickMs = snapshot.lastQualifyingActivityTickMs;
-                        sample.lastQualifyingActivityUtc = snapshot.lastQualifyingActivityUtc;
-                        sample.qualifyingLevelPercent = minimumLevelPercent;
-                        if (sample.endpointMuteKnown && !sample.endpointMuted &&
-                            sample.endpointVolumeKnown && sample.endpointVolume > 0.0f &&
-                            PulseSchedule::QualifyingPeak(sample.peak, minimumLevelPercent)) {
-                            sample.hasQualifyingActivity = true;
-                            sample.lastQualifyingActivityTickMs = sample.lastPollTickMs;
-                            sample.lastQualifyingActivityUtc = sample.lastPollUtc;
-                        }
+                        presence.Add(sample.lastPollTickMs, sample.programPeak,
+                                     minimumLevelPercent / 100.0, *program);
                         sample.hasLastActivity = snapshot.hasLastActivity;
                         sample.lastActivityTickMs = snapshot.lastActivityTickMs;
                         sample.lastActivityUtc = snapshot.lastActivityUtc;
@@ -305,13 +381,9 @@ void AudioActivityMonitor::Configure(const std::wstring& endpointId, bool enable
         if (state.endpointId == endpointId && state.enabled == enabled &&
             state.minimumLevelPercent == minimumLevelPercent) return;
         if (state.endpointId != endpointId) state.snapshot = {};
-        if (state.minimumLevelPercent != minimumLevelPercent) {
-            state.snapshot.hasQualifyingActivity = false;
-            state.snapshot.lastQualifyingActivityTickMs = 0;
-            state.snapshot.lastQualifyingActivityUtc.clear();
-        }
+        if (state.endpointId != endpointId || state.minimumLevelPercent != minimumLevelPercent)
+            state.program->Reset();
         state.minimumLevelPercent = minimumLevelPercent;
-        state.snapshot.qualifyingLevelPercent = minimumLevelPercent;
         state.endpointId = endpointId;
         state.enabled = enabled;
         state.Invalidate();
@@ -333,6 +405,8 @@ AudioActivitySnapshot AudioActivityMonitor::Snapshot() const {
     const auto& state = *impl_->state;
     std::lock_guard<std::mutex> lock(state.mutex);
     auto snapshot = state.snapshot;
+    snapshot.lastAudibleTickMs = state.program->lastAudibleTickMs;
+    snapshot.lastUsefulTickMs = state.program->lastUsefulTickMs;
     const uint64_t now = GetTickCount64();
     if (state.enabled && !state.endpointId.empty() &&
         snapshot.state != AudioActivityState::Unavailable &&
@@ -346,4 +420,8 @@ AudioActivitySnapshot AudioActivityMonitor::Snapshot() const {
         snapshot.endpointVolumeKnown = false;
     }
     return snapshot;
+}
+
+std::shared_ptr<const RestPolicy::ProgramAudio> AudioActivityMonitor::Program() const {
+    return impl_->state->program;
 }

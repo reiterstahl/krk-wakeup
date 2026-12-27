@@ -68,6 +68,7 @@ LevelPercent=1
 Enabled=1
 Startup=0
 Diagnostics=1
+KeepAliveLevelPercent=0
 '@ | Set-Content -Path $settings -Encoding Unicode
     $process = Start-Process -FilePath 'build/Release/krk-wakeup.exe' -PassThru
     $script:window = [IntPtr]::Zero
@@ -75,6 +76,10 @@ Diagnostics=1
         $script:window = [RecoveryTestWindow]::FindWindow('KRKWakeupSettings', 'KRK Wakeup')
         $script:window -ne [IntPtr]::Zero -and (Read-Log) -match 'event=pulse_error'
     } 'initial unavailable-device attempt'
+    Wait-Until { (Read-Log) -match 'event=settings_migrated saved=1' } 'settings migration'
+    $saved = Get-Content $settings -Raw
+    if ($saved -notmatch 'KeepAliveLevelPercent=2\b' -or $saved -notmatch 'SettingsVersion=5\b' -or
+        $saved -notmatch 'IntervalSeconds=1080\b') { throw "Settings were not migrated:`n$saved" }
     Wait-Until { (Read-Log) -match 'event=keepalive_state state=unavailable stage=keepalive_device' } 'continuous stream reports the missing output'
     foreach ($state in @(0, 2, 1, 0)) {
         Send-DisplayState $state
@@ -105,6 +110,15 @@ Diagnostics=1
     $offSize = (Current-Log).Length
     Start-Sleep -Milliseconds 5500
     if ((Current-Log).Length -ne $offSize) { throw 'Disabled diagnostics kept writing' }
+    # "Se apagaron" keeps what happened even with diagnostics off.
+    Send-AppMessage 0x0111 118
+    $incident = Get-ChildItem -Path $logs -Filter 'krk-apagado-*.log' | Select-Object -Last 1
+    if (-not $incident) { throw 'The incident report was not saved' }
+    $report = Get-Content $incident.FullName -Raw
+    foreach ($expected in 'event=app_start', 'event=pulse_error', 'event=lock_policy locked=1', 'event=incident_reported') {
+        if ($report -notmatch $expected) { throw "The incident report lacks $expected" }
+    }
+    Remove-Item $incident.FullName
     Send-AppMessage 0x0111 207 # Enable again without saving unrelated audio settings
     Wait-Until { (Read-Log) -match 'event=instance_snapshot' } 'diagnostics session snapshot'
     Send-AppMessage 0x02B1 8 # WTS_SESSION_UNLOCK
@@ -119,7 +133,10 @@ Diagnostics=1
     Wait-Until { (Read-Log) -match 'event=keepalive_state state=off' } 'pausing stops the continuous stream'
     Send-AppMessage 0x0111 203 # Manual pulse still works while paused/screen-off
     Wait-Until { ([regex]::Matches((Read-Log), 'event=pulse_start kind=test\b')).Count -gt $manualAttempts } 'manual pulse bypass'
-    Write-Host 'Screen interval policy, lock diagnostics, hidden retries, resume recovery, pause, and manual pulse checks passed.'
+    Send-AppMessage 0x0111 107 # Active again
+    Send-AppMessage 0x0218 4 # A suspension announced but never completed
+    Wait-Until { (Read-Log) -match 'event=resume_watchdog' } 'recovery without a resume notification' 22000
+    Write-Host 'Settings migration, incident report, screen interval policy, lock diagnostics, hidden retries, resume recovery, pause, and manual pulse checks passed.'
 } finally {
     if ($process) {
         $process.Refresh()

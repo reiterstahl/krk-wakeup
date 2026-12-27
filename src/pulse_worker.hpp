@@ -29,10 +29,10 @@ struct Config {
     bool enabled = true;
     bool startup = true;
     bool diagnostics = false;
-    // Continuous low tone on a stream that stays open (see keep_alive.hpp).
+    // Low tone, while the speakers rest, on a stream that stays open.
     bool keepAlive = true;
     unsigned keepAliveFrequencyHz = 20;
-    unsigned keepAliveLevelPercent = 0;
+    unsigned keepAliveLevelPercent = 2;
     // Offset the Windows volume so the level leaving the DAC stays constant.
     bool compensateVolume = true;
 };
@@ -76,6 +76,7 @@ struct Status {
     int displayState = -1;
     unsigned effectiveIntervalSeconds = 300;
     bool protectionRequired = true;
+    bool resting = true;
 };
 
 class PulseWorker {
@@ -167,7 +168,7 @@ public:
     Status Snapshot() {
         std::lock_guard<std::mutex> lock(mutex_);
         return {status_, next_, config_.enabled && !config_.endpointId.empty() && !busy_ && !suspended_,
-                busy_, started_, hasSuccess_, lastSuccessTickMs_, lastSuccessUtc_, suspended_, displayState_, Interval(), ProtectionRequired()};
+                busy_, started_, hasSuccess_, lastSuccessTickMs_, lastSuccessUtc_, suspended_, displayState_, Interval(), ProtectionRequired(), resting_};
     }
     void Stop() {
         {
@@ -180,7 +181,7 @@ public:
     }
 private:
     bool ProtectionRequired() const {
-        return PulseSchedule::ProtectionRequired(displayState_, sessionLocked_, defaultOutputKnown_, selectedIsDefault_);
+        return PulseSchedule::ProtectionRequired(displayState_, sessionLocked_, defaultOutputKnown_, selectedIsDefault_, resting_);
     }
     unsigned Interval() const { return PulseSchedule::EffectiveInterval(config_.intervalSeconds, ProtectionRequired()); }
 
@@ -188,12 +189,15 @@ private:
         const bool known = PulseSchedule::FreshDefaultOutput(audio.defaultOutputKnown,
             GetTickCount64(), audio.defaultOutputTickMs);
         const bool selected = known && audio.selectedIsDefault;
-        if (known == defaultOutputKnown_ && selected == selectedIsDefault_) return;
+        const bool resting = RestPolicy::Resting(GetTickCount64(), audio.lastUsefulTickMs);
+        if (known == defaultOutputKnown_ && selected == selectedIsDefault_ && resting == resting_) return;
         defaultOutputKnown_ = known;
         selectedIsDefault_ = selected;
+        resting_ = resting;
         next_ = Clock::now();
         LogEvent("output_policy", "default_output_known=" + std::to_string(known) +
             " selected_is_default=" + std::to_string(selected) +
+            " resting=" + std::to_string(resting) +
             " protection=" + std::to_string(ProtectionRequired()) +
             " effective_interval_s=" + std::to_string(Interval()));
     }
@@ -228,9 +232,9 @@ private:
             }
             if (stopping_) break;
             if (testPending_ == TestKind::None) {
-                // Pulses are never postponed because other audio was observed.
-                // The meter reads before the Windows volume and cannot tell a
-                // brief notification sound from signal the speakers noticed.
+                // Other audio never cancels a pulse. Sustained audio that leaves
+                // Windows at least as strong as the pulse only returns to the
+                // configured interval, and two minutes of silence end that.
                 const auto due = !hasSuccess_ || forcePulse_ || retryPending_ ? next_
                     : PulseSchedule::AfterSuccess(lastPulseStarted_, lastPulseCompleted_, Interval());
                 if (due > Clock::now()) {
@@ -242,6 +246,9 @@ private:
             testPending_ = TestKind::None;
             const Config current = config_;
             const auto renderGeneration = renderGeneration_;
+            // Under another application's audio the boost is unnecessary, and
+            // added to it could overload the shared output.
+            const bool compensate = current.compensateVolume && (test != TestKind::None || resting_);
             started_ = Clock::now();
             const auto started = started_;
             busy_ = true;
@@ -256,7 +263,8 @@ private:
                 " level_pct=" + std::to_string(test == TestKind::Tone ? 5 : current.levelPercent) +
                 " interval_s=" + std::to_string(current.intervalSeconds) +
                 " effective_interval_s=" + std::to_string(Interval()) + " display_state=" + std::to_string(displayState_) +
-                " protection=" + std::to_string(ProtectionRequired()));
+                " protection=" + std::to_string(ProtectionRequired()) +
+                " resting=" + std::to_string(resting_) + " compensate=" + std::to_string(compensate));
             status_ = test == TestKind::Tone ? L"Reproduciendo tono de prueba…"
                     : test == TestKind::Pulse ? L"Enviando pulso de prueba…"
                     : L"Enviando pulso…";
@@ -269,7 +277,7 @@ private:
                 ? RenderPulseIsolated(current.endpointId, 3000, 440, 5, cancelled, 0)
                 : RenderPulseIsolated(current.endpointId, current.durationMs,
                                       current.frequencyHz, current.levelPercent, cancelled,
-                                      current.compensateVolume ? kPulseCompensateVolume : 0u);
+                                      compensate ? kPulseCompensateVolume : 0u);
             lock.lock();
             busy_ = false;
             const auto completed = Clock::now();
@@ -277,6 +285,7 @@ private:
             std::snprintf(errorCode, sizeof(errorCode), "0x%08lX", static_cast<unsigned long>(result.error));
             LogEvent(result.success ? "pulse_ok" : "pulse_error",
                 std::string("stage=") + result.stage + " hr=" + errorCode +
+                " weak=" + std::to_string(result.weak) +
                 " elapsed_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(completed - started).count()) +
                 " superseded=" + std::to_string(renderGeneration != renderGeneration_));
             if (stopping_) break;
@@ -289,7 +298,8 @@ private:
                 lastPulseCompleted_ = completed;
                 lastSuccessTickMs_ = GetTickCount64();
                 lastSuccessUtc_ = UtcNow();
-                status_ = test == TestKind::Tone ? L"Tono de prueba enviado."
+                status_ = result.weak ? L"Pulso débil: sube el volumen."
+                        : test == TestKind::Tone ? L"Tono de prueba enviado."
                         : test == TestKind::Pulse ? L"Pulso de prueba enviado."
                         : L"Pulso enviado.";
                 next_ = PulseSchedule::AfterSuccess(started, completed, Interval());
@@ -334,6 +344,7 @@ private:
     bool sessionLocked_ = false;
     bool defaultOutputKnown_ = false;
     bool selectedIsDefault_ = false;
+    bool resting_ = true;
     TestKind testPending_ = TestKind::None;
 };
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rest_policy.hpp"
+
 #include <windows.h>
 
 #include <cstdint>
@@ -34,10 +36,13 @@ struct AudioActivitySnapshot {
     // GetTickCount64 includes time spent asleep. UTC is for human-readable logs.
     uint64_t lastActivityTickMs = 0;
     std::string lastActivityUtc;
-    bool hasQualifyingActivity = false;
-    uint64_t lastQualifyingActivityTickMs = 0;
-    std::string lastQualifyingActivityUtc;
-    unsigned qualifyingLevelPercent = 1;
+    // Audio from other applications on this output, without this app's own
+    // signal: level after the Windows volume, and when it was last heard.
+    bool programKnown = false;
+    double programPeak = 0.0;
+    unsigned programSessions = 0;
+    uint64_t lastAudibleTickMs = 0;
+    uint64_t lastUsefulTickMs = 0;
     // Progress lets callers identify a blocked activation/poll independently of
     // the last audio observation. Zero means no connection attempt yet.
     uint64_t attemptStartedTickMs = 0;
@@ -63,12 +68,15 @@ public:
 
     // Switching endpoint clears its history. Disabling stops endpoint queries;
     // history for the same endpoint remains available until the process exits.
+    // Audio from other applications is useful from `minimumLevelPercent` up.
     void Configure(const std::wstring& endpointId, bool enabled, unsigned minimumLevelPercent = 1);
     // Recreate COM endpoint interfaces after resume; retain the last observation.
     void Resume();
     // Samples older than five seconds become Unknown rather than remaining
     // Quiet/Active when a device call stalls or the machine is suspended.
     AudioActivitySnapshot Snapshot() const;
+    // Shared with the playback thread, which may outlive this object.
+    std::shared_ptr<const RestPolicy::ProgramAudio> Program() const;
 
 private:
     struct Impl;

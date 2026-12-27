@@ -1,5 +1,6 @@
 #include "playback.hpp"
 #include "pulse_schedule.hpp"
+#include "rest_policy.hpp"
 #include "signal.hpp"
 
 #include <cstdlib>
@@ -49,31 +50,76 @@ int main() {
           "Screen-off mode must cap the interval at five minutes");
     Check(PulseSchedule::EffectiveInterval(60, true) == 60,
           "Screen-off mode must not lengthen a shorter configured interval");
-    Check(PulseSchedule::QualifyingPeak(0.05f, 5) && !PulseSchedule::QualifyingPeak(0.049f, 5) &&
-          !PulseSchedule::QualifyingPeak(0.0f, 1) &&
-          !PulseSchedule::QualifyingPeak(std::numeric_limits<float>::quiet_NaN(), 5),
-          "Only finite audio at least as strong as the configured pulse counts as qualifying");
-    Check(!PulseSchedule::ProtectionRequired(1, false, true, true),
-          "Only an on-screen, unlocked session with the saved default output uses normal mode");
+    Check(!PulseSchedule::ProtectionRequired(1, false, true, true, false),
+          "Only an on-screen, unlocked session playing on the saved default output uses normal mode");
+    Check(PulseSchedule::ProtectionRequired(1, false, true, true, true),
+          "Resting speakers require protection even with the screen on");
     for (int screen : {-1, 0, 2})
-        Check(PulseSchedule::ProtectionRequired(screen, false, true, true),
+        Check(PulseSchedule::ProtectionRequired(screen, false, true, true, false),
               "Unknown, off, and dim displays require protection");
-    Check(PulseSchedule::ProtectionRequired(1, true, true, true) &&
-          PulseSchedule::ProtectionRequired(1, false, true, false) &&
-          PulseSchedule::ProtectionRequired(1, false, false, true),
+    Check(PulseSchedule::ProtectionRequired(1, true, true, true, false) &&
+          PulseSchedule::ProtectionRequired(1, false, true, false, false) &&
+          PulseSchedule::ProtectionRequired(1, false, false, true, false),
           "Lock, another default output, or unknown routing must activate protection");
     Check(PulseSchedule::FreshDefaultOutput(true, 10000, 9000) &&
           !PulseSchedule::FreshDefaultOutput(true, 10000, 7999) &&
           !PulseSchedule::FreshDefaultOutput(true, 10000, 10001) &&
           !PulseSchedule::FreshDefaultOutput(false, 10000, 9999),
           "Stale, future, or unknown route samples must not disable protection");
+    // Rest: who has to feed the speakers.
+    {
+        using namespace RestPolicy;
+        ProgramAudio audio;
+        PresenceDetector detector;
+        uint64_t tick = 1000000;
+        const auto play = [&](uint64_t milliseconds, double peak) {
+            for (const uint64_t end = tick + milliseconds; tick < end; tick += 100)
+                detector.Add(tick, peak, 0.01, audio);
+        };
+        const auto tone = [&] { return ToneWanted(tick, audio.lastAudibleTickMs, audio.lastUsefulTickMs); };
+        const auto resting = [&] { return Resting(tick, audio.lastUsefulTickMs); };
+        Check(resting() && tone(), "Without any observation the app must provide the signal");
+        play(500, 0.5);
+        Check(resting(), "A notification sound must not count as useful audio");
+        Check(!tone(), "The tone must step aside for a sound");
+        play(5000, 0.0);
+        Check(resting() && tone(), "The tone must return shortly after a notification");
+        for (int ding = 0; ding < 20; ++ding) { play(500, 0.5); play(5500, 0.0); }
+        Check(resting(), "Sparse notifications must never postpone the protection");
+        play(60000, 0.009);
+        Check(resting() && tone(), "Audio weaker than the pulse must not replace it");
+        play(60000, std::numeric_limits<double>::quiet_NaN());
+        Check(resting() && tone(), "Invalid readings must not count as audio");
+        play(4000, 0.2);
+        Check(!resting() && !tone(), "Music must take over within seconds");
+        play(119000, 0.0);
+        Check(!resting() && !tone(), "A pause between songs must not start the tone");
+        play(2000, 0.0);
+        Check(resting() && tone(), "Two minutes of silence must start the tone");
+        play(4000, 0.2);
+        tick += 600000;  // The observer stalls or the computer sleeps.
+        Check(resting() && tone(), "A stalled observer must not keep the signal off");
+        audio.Reset();
+        Check(resting() && tone(), "Changing the output must forget earlier audio");
+        PresenceDetector late;
+        for (int sample = 0; sample < 4; ++sample) late.Add(tick += 2000, 0.5, 0.01, audio);
+        Check(resting(), "A few late readings must not count as continuous audio");
+    }
     // Signal shape and volume compensation.
     using namespace Signal;
     Check(CompensatedLevel(0.02, true, true, 1.0) == 0.02, "Full volume needs no compensation");
     Check(std::abs(CompensatedLevel(0.02, true, true, 0.5) - 0.04) < 1e-12,
           "Half the volume must double the digital level");
-    Check(std::abs(CompensatedLevel(0.02, true, true, 0.001) - 0.2) < 1e-12,
-          "Compensation must stop at ten times the requested level");
+    Check(std::abs(CompensatedLevel(0.01, true, true, 0.001) - 0.3) < 1e-12,
+          "Compensation must stop at thirty times the requested level");
+    for (const double decibels : {-17.0, -24.0, -27.0}) {
+        const double gain = DecibelsToLinear(decibels);  // Roughly 30, 20 and 16 % in Windows.
+        Check(std::abs(CompensatedLevel(0.01, true, true, gain) * gain - 0.01) < 1e-12 &&
+              std::abs(CompensatedLevel(0.02, true, true, gain) * gain - 0.02) < 1e-12,
+              "A Windows volume of 16 to 30 % must not weaken the pulse or the tone");
+        Check(std::lround(DitherLevel(true, true, gain) * gain * 32767.0) == 1,
+              "Dither must survive a low Windows volume on a 16-bit output");
+    }
     Check(CompensatedLevel(0.10, true, true, 0.01) == kMaxDigitalLevel,
           "Compensation must leave digital headroom");
     Check(CompensatedLevel(0.02, false, true, 0.1) == 0.02 &&
@@ -86,11 +132,10 @@ int main() {
           "The cap must be reported only when it weakens the signal");
     Check(std::abs(DecibelsToLinear(-20.0) - 0.1) < 1e-12 && DecibelsToLinear(0.0) == 1.0,
           "Decibels must convert to a linear gain");
-    const PulseShape cold = MakePulse(48000, 1000, 440, true);
-    const PulseShape warm = MakePulse(48000, 1000, 440, false);
-    Check(cold.leadFrames == 72000 && warm.leadFrames == 0 && cold.toneFrames == 48000 &&
+    const PulseShape cold = MakePulse(48000, 1000, 440);
+    Check(cold.leadFrames == 72000 && cold.toneFrames == 48000 &&
           cold.Total() == 72000 + 48000 + 12000,
-          "An idle output must get a lead-in; a playing output must not wait");
+          "Every pulse must get a lead-in and a tail");
     double leadPeak = 0, tonePeak = 0, tailPeak = 0;
     for (uint64_t frame = 0; frame < cold.Total(); ++frame) {
         const double value = std::abs(cold.Sample(frame, 0.05));
@@ -105,7 +150,7 @@ int main() {
           cold.Envelope(cold.leadFrames + cold.toneFrames - 1) == 0.0 &&
           cold.Envelope(cold.leadFrames + cold.toneFrames / 2) == 1.0,
           "The tone must start and end at zero");
-    Check(MakePulse(48000, 100, 440, false).fadeFrames == 1200,
+    Check(MakePulse(48000, 100, 440).fadeFrames == 1200,
           "A short pulse must still have a full-level section");
     ContinuousTone tone;
     tone.Configure(48000, 20);
@@ -150,6 +195,22 @@ int main() {
     gentle.SetTarget(0.2);
     for (int frame = 0; frame < 4800; ++frame) gentle.Next();
     Check(gentle.Level() < 0.2 * 0.004, "A released tone must stay silent");
+    ContinuousTone gated;
+    gated.Configure(48000, 20);
+    gated.SetTarget(0.2);
+    for (int frame = 0; frame < 48000 * 4; ++frame) gated.Next();
+    gated.SetGate(false);
+    previous = gated.Next();
+    jump = 0;
+    for (int frame = 0; frame < 48000; ++frame) {
+        const double value = gated.Next();
+        jump = std::max(jump, std::abs(value - previous));
+        previous = value;
+    }
+    Check(jump < 0.001 && gated.Level() < 1e-5, "Other audio must silence the tone without a click");
+    gated.SetGate(true);
+    for (int frame = 0; frame < 48000 * 4; ++frame) gated.Next();
+    Check(gated.Level() > 0.199, "The tone must return to its level after other audio stops");
     Format pcm16{false, 16, 2, 4, 48000};
     uint8_t frameBytes[4] = {};
     WriteFrame(frameBytes, pcm16, 0.5);

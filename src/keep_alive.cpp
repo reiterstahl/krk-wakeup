@@ -1,6 +1,7 @@
 #include "keep_alive.hpp"
 
 #include "diagnostics.hpp"
+#include "process_priority.hpp"
 #include "signal.hpp"
 #include "wasapi_util.hpp"
 
@@ -47,6 +48,13 @@ KeepAliveState FailureState(HRESULT hr, const char* stage) {
         hr == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED))
         return KeepAliveState::Unavailable;
     return KeepAliveState::Error;
+}
+}  // namespace
+
+namespace {
+bool ToneWanted(const KeepAliveConfig& config) {
+    return !config.program || RestPolicy::ToneWanted(GetTickCount64(),
+        config.program->lastAudibleTickMs, config.program->lastUsefulTickMs);
 }
 }  // namespace
 
@@ -187,6 +195,9 @@ struct KeepAliveStream::Impl {
                 WasapiUtil::ReadPathGain(endpointVolume.Get(), sessionVolume.Get());
             tone.SetTarget(Signal::CompensatedLevel(requested, active.compensateVolume,
                                                     path.known, path.gain));
+            tone.SetDither(Signal::DitherLevel(active.compensateVolume, path.known, path.gain));
+            bool toneWanted = ToneWanted(active);
+            tone.SetGate(toneWanted);
             uint64_t framesWritten = 0;
             unsigned underruns = 0;
             bool started = false;
@@ -252,6 +263,13 @@ struct KeepAliveStream::Impl {
                     path = WasapiUtil::ReadPathGain(endpointVolume.Get(), sessionVolume.Get());
                     tone.SetTarget(Signal::CompensatedLevel(requested, active.compensateVolume,
                                                             path.known, path.gain));
+                    tone.SetDither(Signal::DitherLevel(active.compensateVolume, path.known, path.gain));
+                    const bool wanted = ToneWanted(active);
+                    if (wanted != toneWanted) {
+                        toneWanted = wanted;
+                        tone.SetGate(wanted);
+                        LogEvent("keepalive_tone", std::string("on=") + (wanted ? "1" : "0"));
+                    }
                 }
                 failure = write(0);
                 if (FAILED(failure)) break;
@@ -292,6 +310,7 @@ struct KeepAliveStream::Impl {
                 snapshot.levelPercent = active.levelPercent;
                 snapshot.pathGainKnown = path.known;
                 snapshot.pathGain = path.gain;
+                snapshot.toneWanted = toneWanted;
                 snapshot.digitalLevel = tone.Level();
                 snapshot.limited = Signal::CompensationLimited(requested, active.compensateVolume,
                                                                path.known, path.gain);
@@ -321,6 +340,7 @@ struct KeepAliveStream::Impl {
                 HRESULT result;
                 ~ComScope() { if (SUCCEEDED(result)) CoUninitialize(); }
             } comScope{com};
+            const AudioThreadPriority priority;
             // All interfaces, including their final Release, remain on this thread.
             for (;;) {
                 uint64_t current = 0;
@@ -422,7 +442,7 @@ void KeepAliveStream::Configure(const KeepAliveConfig& config) {
         const KeepAliveConfig& old = state.config;
         if (old.endpointId == config.endpointId && old.enabled == config.enabled &&
             old.frequencyHz == config.frequencyHz && old.levelPercent == config.levelPercent &&
-            old.compensateVolume == config.compensateVolume) return;
+            old.compensateVolume == config.compensateVolume && old.program == config.program) return;
         state.config = config;
         ++state.revision;
     }

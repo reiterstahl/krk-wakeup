@@ -1,19 +1,22 @@
 #pragma once
 
+#include "rest_policy.hpp"
+
 #include <windows.h>
 
 #include <cstdint>
 #include <memory>
 #include <string>
 
-// A stream that stays open on the saved output and plays a continuous tone
-// low enough in frequency and level to go unheard on small monitors.
+// A stream that stays open on the saved output. While the speakers rest it plays
+// a tone low enough in frequency and level to go unheard on small monitors;
+// while another application is playing, the stream stays open and silent.
 //
 // It exists because of how the hardware behaves. With no stream open, Windows
 // stops feeding a USB DAC and the DAC mutes its output; the next short pulse
 // then lands on a device that is still waking up. While this stream runs the
-// DAC never idles, and the speakers receive signal all the time rather than
-// for one second every few minutes.
+// DAC never idles, and resting speakers receive signal all the time rather
+// than for a few seconds every few minutes.
 //
 // Windows treats an open audio stream as a reason to keep the computer awake:
 // automatic sleep does not start while this is running. Turning the display
@@ -26,6 +29,8 @@ struct KeepAliveConfig {
     // 0 keeps the DAC running with inaudible dither only.
     unsigned levelPercent = 2;
     bool compensateVolume = true;
+    // Audio from other applications. Without it the tone never stops.
+    std::shared_ptr<const RestPolicy::ProgramAudio> program;
 };
 
 enum class KeepAliveState {
@@ -58,6 +63,8 @@ struct KeepAliveSnapshot {
     unsigned levelPercent = 0;
     bool pathGainKnown = false;
     double pathGain = 1.0;
+    // False while the tone steps aside for another application's audio.
+    bool toneWanted = true;
     // Level written to Windows, 0..1, after volume compensation.
     double digitalLevel = 0.0;
     // The compensation hit its cap: the signal leaving Windows is weaker than

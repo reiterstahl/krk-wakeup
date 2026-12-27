@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <mutex>
 #include <vector>
 
@@ -15,6 +16,10 @@ bool g_enabled = false;
 unsigned g_part = 0;
 constexpr DWORD kMaxLogBytes = 1024 * 1024;
 constexpr size_t kMaxFiles = 12;
+// About a day of ordinary activity.
+constexpr size_t kMaxRememberedBytes = 4 * 1024 * 1024;
+std::deque<std::string> g_remembered;
+size_t g_rememberedBytes = 0;
 
 void ChoosePath() {
     const std::wstring instance(g_instance.begin(), g_instance.end());
@@ -43,7 +48,30 @@ void PruneLogs() {
     }
 }
 
-bool WriteLocked(const char* event, const std::string& details) {
+std::string FormatLine(const char* event, const std::string& details) {
+    SYSTEMTIME utc;
+    GetSystemTime(&utc);
+    char prefix[224];
+    std::snprintf(prefix, sizeof(prefix),
+        "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ tick_ms=%llu instance=%s pid=%lu version=%s event=%s",
+        static_cast<unsigned>(utc.wYear), static_cast<unsigned>(utc.wMonth),
+        static_cast<unsigned>(utc.wDay), static_cast<unsigned>(utc.wHour),
+        static_cast<unsigned>(utc.wMinute), static_cast<unsigned>(utc.wSecond),
+        static_cast<unsigned>(utc.wMilliseconds), static_cast<unsigned long long>(GetTickCount64()),
+        g_instance.c_str(), GetCurrentProcessId(), KRK_WAKEUP_VERSION, event);
+    return std::string(prefix) + (details.empty() ? "" : " " + details) + "\r\n";
+}
+
+bool WriteLocked(const char* event, const std::string& details, bool remember = true) {
+    const std::string line = FormatLine(event, details);
+    if (remember) {
+        g_remembered.push_back(line);
+        g_rememberedBytes += line.size();
+        while (g_rememberedBytes > kMaxRememberedBytes) {
+            g_rememberedBytes -= g_remembered.front().size();
+            g_remembered.pop_front();
+        }
+    }
     if (!g_enabled || g_directory.empty()) return true;
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &info) &&
@@ -55,17 +83,6 @@ bool WriteLocked(const char* event, const std::string& details) {
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
-    SYSTEMTIME utc;
-    GetSystemTime(&utc);
-    char prefix[224];
-    std::snprintf(prefix, sizeof(prefix),
-        "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ tick_ms=%llu instance=%s pid=%lu version=%s event=%s",
-        static_cast<unsigned>(utc.wYear), static_cast<unsigned>(utc.wMonth),
-        static_cast<unsigned>(utc.wDay), static_cast<unsigned>(utc.wHour),
-        static_cast<unsigned>(utc.wMinute), static_cast<unsigned>(utc.wSecond),
-        static_cast<unsigned>(utc.wMilliseconds), static_cast<unsigned long long>(GetTickCount64()),
-        g_instance.c_str(), GetCurrentProcessId(), KRK_WAKEUP_VERSION, event);
-    const std::string line = std::string(prefix) + (details.empty() ? "" : " " + details) + "\r\n";
     DWORD written = 0;
     const bool ok = WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
                     written == line.size();
@@ -129,4 +146,34 @@ std::wstring DiagnosticsDirectory() {
 void LogEvent(const char* event, const std::string& details) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     WriteLocked(event, details);
+}
+
+void LogSample(const char* event, const std::string& details) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    WriteLocked(event, details, false);
+}
+
+std::wstring SaveIncident(const std::string& details) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_directory.empty()) return {};
+    WriteLocked("incident_reported", details);
+    if (!CreateDirectoryW(g_directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return {};
+    SYSTEMTIME local;
+    GetLocalTime(&local);
+    wchar_t name[64];
+    swprintf_s(name, L"\\krk-apagado-%04u%02u%02u-%02u%02u%02u.log", local.wYear, local.wMonth,
+               local.wDay, local.wHour, local.wMinute, local.wSecond);
+    const std::wstring path = g_directory + name;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    bool ok = true;
+    for (const std::string& line : g_remembered) {
+        DWORD written = 0;
+        ok = ok && WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
+            written == line.size();
+    }
+    CloseHandle(file);
+    return ok ? path : std::wstring{};
 }

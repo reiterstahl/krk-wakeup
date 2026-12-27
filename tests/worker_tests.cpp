@@ -7,6 +7,7 @@
 namespace {
 std::atomic<unsigned> attempts{0};
 std::atomic<bool> wrongDestination{false};
+std::atomic<unsigned> lastFlags{0};
 void Check(bool condition, const char* description) {
     if (!condition) { std::cerr << description << '\n'; std::exit(1); }
 }
@@ -23,8 +24,9 @@ void Wait(Predicate predicate, const char* description) {
 // A simulated renderer lets the actual threaded scheduler run without any
 // Windows audio device, default-device changes, UI timer, or speaker hardware.
 PulseResult RenderPulseIsolated(const std::wstring& endpointId, unsigned, unsigned, unsigned,
-                                const std::function<bool()>& cancelled, unsigned) {
+                                const std::function<bool()>& cancelled, unsigned flags) {
     if (endpointId != L"saved-DAC") wrongDestination = true;
+    lastFlags = flags;
     ++attempts;
     const bool stopped = cancelled();
     return {!stopped, false, stopped ? E_ABORT : S_OK, "simulated", false};
@@ -36,6 +38,7 @@ int main() {
     using namespace std::chrono;
     std::atomic<bool> selected{true};
     std::atomic<bool> known{true};
+    std::atomic<bool> playing{true};
     Config config;
     config.endpointId = L"saved-DAC";
     config.intervalSeconds = 1080;
@@ -46,17 +49,22 @@ int main() {
         audio.defaultOutputKnown = known.load();
         audio.selectedIsDefault = selected.load();
         audio.defaultOutputTickMs = GetTickCount64();
-        // Simulate a meter continuously reporting activity: it must not
-        // postpone protection pulses or change their saved destination.
+        // Another application playing music must not postpone protection
+        // pulses or change their saved destination.
         audio.endpointMuteKnown = audio.endpointVolumeKnown = true;
         audio.endpointVolume = 1;
-        audio.hasQualifyingActivity = true;
-        audio.lastQualifyingActivityTickMs = audio.lastPollTickMs = GetTickCount64();
+        audio.lastPollTickMs = GetTickCount64();
+        audio.lastUsefulTickMs = playing ? GetTickCount64() : 0;
         return audio;
     });
     Wait([&] { return worker.Snapshot().hasSuccess; }, "Initial protection pulse must complete");
     worker.SetDisplayState(1);
     Wait([&] { return worker.Snapshot().effectiveIntervalSeconds == 1080; }, "Normal mode must retain 18 minutes");
+    playing = false; // Nothing plays: the computer rests with its screen on.
+    Wait([&] { return worker.Snapshot().effectiveIntervalSeconds == 300; }, "Resting speakers must be protected with the screen on");
+    Check(worker.Snapshot().next <= Clock::now() + seconds(300), "Rest must shorten an already pending deadline");
+    playing = true;
+    Wait([&] { return worker.Snapshot().effectiveIntervalSeconds == 1080; }, "Music must restore the normal interval");
     selected = false; // Headphones become default while the screen stays on.
     Wait([&] { return worker.Snapshot().effectiveIntervalSeconds == 300; }, "Headphones must activate protection without a UI timer");
     auto status = worker.Snapshot();
@@ -77,6 +85,9 @@ int main() {
     worker.Configure(config);
     const unsigned before = attempts;
     Wait([&] { return attempts.load() >= before + 2; }, "Continuously active meter must not suppress protection pulses");
+    Check(lastFlags == 0, "Pulses under music must not be boosted");
+    playing = false;
+    Wait([&] { return lastFlags == kPulseCompensateVolume; }, "Resting pulses must offset the Windows volume");
     config.enabled = false;
     worker.Configure(config);
     worker.SetSessionLocked(true);

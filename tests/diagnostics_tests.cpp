@@ -80,6 +80,26 @@ void ExerciseDiagnostics() {
     Check(fs::is_empty(temporary.path),
           "Disabled diagnostics must not create a Logs directory or files");
 
+    LogSample("frequent_sample", "disabled=true");
+    const fs::path incident = SaveIncident("reason=test");
+    Check(incident.parent_path() == expectedLogs && fs::is_regular_file(incident),
+          "An incident must be saved even with diagnostics disabled");
+    const auto remembered = Read(incident);
+    Check(remembered.find("event=must_not_exist disabled=true") != std::string::npos &&
+          remembered.find("event=incident_reported reason=test") != std::string::npos,
+          "An incident must include what happened before it was reported");
+    Check(remembered.find("frequent_sample") == std::string::npos,
+          "Frequent samples must not push older events out of memory");
+    Check(!DiagnosticsEnabled() && OwnLogCount(expectedLogs) == 0,
+          "Saving an incident must not enable the optional log");
+    const std::string filler(64 * 1024, 'y');
+    for (unsigned index = 0; index < 200; ++index) LogEvent("filler", filler);
+    Sleep(1100);  // File names have a resolution of one second.
+    const fs::path bounded = SaveIncident("reason=bounded");
+    Check(bounded != incident && fs::file_size(bounded) < 5 * 1024 * 1024 &&
+          Read(bounded).find("event=must_not_exist") == std::string::npos,
+          "Remembered events must have a size limit and drop the oldest first");
+
     Check(SetDiagnosticsEnabled(true), "Could not enable diagnostics");
     Check(DiagnosticsEnabled(), "Enabled diagnostics state was not retained");
     const fs::path first = DiagnosticsPath();

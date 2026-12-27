@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(KRKWakeup VERSION 0.4.2 LANGUAGES CXX RC)
+project(KRKWakeup VERSION 0.5.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "KRK Wakeup requires Windows")
@@ -18,15 +18,17 @@ add_executable(krk-wakeup WIN32
     src/keep_alive.cpp
     src/keep_alive.hpp
     src/playback.hpp
+    src/process_priority.hpp
     src/pulse_schedule.hpp
     src/pulse_worker.hpp
+    src/rest_policy.hpp
     src/signal.hpp
     src/wasapi_util.hpp
     app.rc
 )
 target_compile_features(krk-wakeup PRIVATE cxx_std_17)
 target_compile_definitions(krk-wakeup PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 KRK_WAKEUP_VERSION="${PROJECT_VERSION}")
-target_link_libraries(krk-wakeup PRIVATE ole32 uuid shell32 advapi32 dwmapi gdi32 comctl32 wtsapi32)
+target_link_libraries(krk-wakeup PRIVATE ole32 uuid shell32 advapi32 dwmapi gdi32 comctl32 wtsapi32 avrt)
 if(MSVC)
     set_property(TARGET krk-wakeup PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(krk-wakeup PRIVATE /W4 /permissive- /EHsc /utf-8)
@@ -45,8 +47,8 @@ if(BUILD_TESTING)
     add_executable(diagnostics-tests tests/diagnostics_tests.cpp src/diagnostics.cpp)
     # Plays through a real output. It does nothing unless KRK_AUDIO_TEST=1.
     add_executable(real-audio-tests tests/real_audio_tests.cpp src/audio.cpp src/keep_alive.cpp
-                   src/diagnostics.cpp)
-    target_link_libraries(real-audio-tests PRIVATE ole32 uuid)
+                   src/audio_activity.cpp src/diagnostics.cpp)
+    target_link_libraries(real-audio-tests PRIVATE ole32 uuid avrt)
     foreach(test_target IN ITEMS audio-process-tests diagnostics-tests worker-tests real-audio-tests)
         target_compile_features(${test_target} PRIVATE cxx_std_17)
         target_include_directories(${test_target} PRIVATE src)
@@ -61,7 +63,7 @@ if(BUILD_TESTING)
     add_test(NAME worker-routing-and-protection COMMAND worker-tests)
     set_tests_properties(worker-routing-and-protection PROPERTIES TIMEOUT 35)
     add_test(NAME real-output-stream COMMAND real-audio-tests)
-    set_tests_properties(real-output-stream PROPERTIES TIMEOUT 90)
+    set_tests_properties(real-output-stream PROPERTIES TIMEOUT 150)
     add_test(NAME optional-instance-diagnostics COMMAND diagnostics-tests)
     set_tests_properties(optional-instance-diagnostics PROPERTIES TIMEOUT 20)
 endif()

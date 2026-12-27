@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "playback.hpp"
+#include "process_priority.hpp"
 #include "signal.hpp"
 #include "wasapi_util.hpp"
 
@@ -45,10 +46,6 @@ PulseResult RenderPulse(const std::wstring& endpointId, unsigned durationMs,
     if (WasapiUtil::ReadPathGain(endpointVolume.Get(), nullptr).muted)
         return Failure(HRESULT_FROM_WIN32(ERROR_NOT_READY), "endpoint_muted", false, true);
 
-    // Decide before opening our own stream: with nothing else playing, the
-    // DAC is idle and would swallow the start of the pulse.
-    const bool coldOutput = !WasapiUtil::HasActiveSession(device.Get());
-
     ComPtr<IAudioClient> client;
     hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                           reinterpret_cast<void**>(client.GetAddressOf()));
@@ -78,10 +75,12 @@ PulseResult RenderPulse(const std::wstring& endpointId, unsigned durationMs,
         return Failure(FAILED(hr) ? hr : E_UNEXPECTED, "buffer_size");
 
     const Signal::PulseShape shape = Signal::MakePulse(format.sampleRate, durationMs,
-                                                       frequencyHz, coldOutput);
+                                                       frequencyHz);
     const uint64_t total = shape.Total();
     const bool compensate = (flags & kPulseCompensateVolume) != 0;
-    double level = Signal::CompensatedLevel(levelPercent / 100.0, compensate, path.known, path.gain);
+    const double requested = levelPercent / 100.0;
+    double level = Signal::CompensatedLevel(requested, compensate, path.known, path.gain);
+    double dither = Signal::DitherLevel(compensate, path.known, path.gain);
     ULONGLONG gainReadTick = GetTickCount64();
     const auto fill = [&](BYTE* buffer, UINT32 frames, uint64_t offset) {
         // Follow volume changes during the pulse; a reduction of the digital
@@ -90,14 +89,16 @@ PulseResult RenderPulse(const std::wstring& endpointId, unsigned durationMs,
         if (compensate && tick - gainReadTick >= 50) {
             gainReadTick = tick;
             path = WasapiUtil::ReadPathGain(endpointVolume.Get(), sessionVolume.Get());
-            level = Signal::CompensatedLevel(levelPercent / 100.0, true, path.known, path.gain);
+            level = Signal::CompensatedLevel(requested, true, path.known, path.gain);
+            dither = Signal::DitherLevel(true, path.known, path.gain);
         }
         for (UINT32 frame = 0; frame < frames; ++frame) {
             Signal::WriteFrame(buffer + static_cast<size_t>(frame) * format.bytesPerFrame,
-                               format, shape.Sample(offset + frame, level));
+                               format, shape.Sample(offset + frame, level, dither));
         }
     };
 
+    const AudioThreadPriority priority;
     const UINT32 initial = static_cast<UINT32>(std::min<uint64_t>(bufferFrames, total));
     BYTE* initialBuffer = nullptr;
     hr = render->GetBuffer(initial, &initialBuffer);
@@ -152,5 +153,6 @@ PulseResult RenderPulse(const std::wstring& endpointId, unsigned durationMs,
     const HRESULT stopped = client->Stop();
     if (FAILED(hr)) return Failure(hr, stage);
     if (FAILED(stopped)) return Failure(stopped, "stop");
-    return {true, false, S_OK, coldOutput ? "complete_cold" : "complete", false};
+    return {true, false, S_OK, "complete", false,
+            Signal::CompensationLimited(requested, compensate, path.known, path.gain)};
 }
