@@ -144,6 +144,7 @@ int main(int argc, char** argv) {
     config.frequencyHz = 20;
     config.levelPercent = 2;
     config.compensateVolume = true;
+    config.toneEveryMs = 0;  // No pauses until the test that is about them.
     stream.Configure(config);
     Check(WaitFor([&] { return stream.Snapshot().state == KeepAliveState::Running; }, 8000),
           std::string("the continuous stream must start; state=") +
@@ -256,6 +257,29 @@ int main(int argc, char** argv) {
     Check(SUCCEEDED(volume->SetMasterVolumeLevelScalar(1.0f, nullptr)), "restore volume at the end");
     DeleteFileW(other.c_str());
 
+    // 7. At rest the tone comes and goes by itself while the stream stays open.
+    config.program = nullptr;
+    config.toneMs = 5000;
+    config.toneEveryMs = 10000;
+    stream.Configure(config);
+    for (int round = 0; round < 2; ++round) {
+        Check(WaitFor([&] { return stream.Snapshot().digitalLevel > 0.0195; }, 9000), "each tone must reach its level");
+        peak = PeakDuring(meter.Get(), [] { Sleep(500); });
+        Check(peak > 0.014f && peak < 0.026f, "each tone must reach the output");
+        Check(WaitFor([&] { return stream.Snapshot().digitalLevel < 0.0002; }, 7000), "each tone must end");
+        const KeepAliveSnapshot pause = stream.Snapshot();
+        Sleep(300);
+        const float silence = PeakDuring(meter.Get(), [] { Sleep(1000); });
+        const KeepAliveSnapshot later = stream.Snapshot();
+        std::cout << "tone " << peak << ", pause " << silence << ", next_in_ms="
+                  << static_cast<int64_t>(pause.nextToneTickMs - GetTickCount64()) << '\n';
+        Check(silence < 0.0005f, "the pause must be silent");
+        Check(pause.toneWanted && !pause.toneOn && pause.nextToneTickMs > GetTickCount64(),
+              "the pause must announce the next tone");
+        Check(later.state == KeepAliveState::Running && later.playedMs >= pause.playedMs + 500 &&
+              later.connections == pause.connections, "the stream must go on during the pause");
+    }
+
     config.enabled = false;
     stream.Configure(config);
     Check(WaitFor([&] { return stream.Snapshot().state == KeepAliveState::Off; }, 3000),
@@ -263,7 +287,7 @@ int main(int argc, char** argv) {
     Check(WaitFor([&] { return !WasapiUtil::HasActiveSession(device.Get()); }, 3000),
           "a stopped stream must release the output");
 
-    // 7. An output that does not exist is reported and retried, never replaced.
+    // 8. An output that does not exist is reported and retried, never replaced.
     config.endpointId = L"not-a-real-output";
     config.enabled = true;
     stream.Configure(config);

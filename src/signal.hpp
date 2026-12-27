@@ -165,7 +165,8 @@ inline PulseShape MakePulse(unsigned sampleRate, unsigned durationMs, unsigned f
 // It starts after a silent lead-in and the level moves towards its target
 // smoothly: quickly downwards, so a volume increase in Windows is answered at
 // once, and slowly upwards. Release() fades it out without cutting the wave.
-// The gate silences the tone while other audio plays; the stream goes on.
+// The gate silences the tone, quickly when other audio plays and gently when it
+// only pauses; the stream goes on.
 class ContinuousTone {
 public:
     void Configure(unsigned sampleRate, unsigned frequencyHz, unsigned leadInMs = 0) {
@@ -177,9 +178,13 @@ public:
         release_ = 1.0 - std::exp(-6.0 / std::max<double>(1.0,
             static_cast<double>(FramesFor(kContinuousReleaseMs, sampleRate_))));
         gateDown_ = 1.0 - std::exp(-1.0 / (0.080 * sampleRate_));
+        gateClose_ = gateDown_;
         leadFrames_ = FramesFor(leadInMs, sampleRate_);
     }
-    void SetGate(bool open) { gateTarget_ = open ? 1.0 : 0.0; }
+    void SetGate(bool open, bool quick = true) {
+        gateTarget_ = open ? 1.0 : 0.0;
+        gateClose_ = quick ? gateDown_ : up_;
+    }
     void SetDither(double level) { dither_ = level; }
     void SetTarget(double level) {
         if (!releasing_) target_ = std::clamp(level, 0.0, kMaxDigitalLevel);
@@ -193,7 +198,7 @@ public:
         if (position_ < leadFrames_) return Dither(position_++, dither_);
         level_ += (target_ - level_) *
             (releasing_ ? release_ : target_ < level_ ? down_ : up_);
-        gate_ += (gateTarget_ - gate_) * (gateTarget_ < gate_ ? gateDown_ : up_);
+        gate_ += (gateTarget_ - gate_) * (gateTarget_ < gate_ ? gateClose_ : up_);
         const double value = level_ * gate_ * std::sin(phase_) + Dither(position_++, dither_);
         phase_ += step_;
         if (phase_ >= kTau) phase_ -= kTau;
@@ -206,6 +211,7 @@ private:
     double up_ = 1.0;
     double release_ = 1.0;
     double gateDown_ = 1.0;
+    double gateClose_ = 1.0;
     double gate_ = 0.0;
     double gateTarget_ = 1.0;
     double dither_ = kDitherLevel;

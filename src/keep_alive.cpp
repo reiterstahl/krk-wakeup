@@ -196,8 +196,20 @@ struct KeepAliveStream::Impl {
             tone.SetTarget(Signal::CompensatedLevel(requested, active.compensateVolume,
                                                     path.known, path.gain));
             tone.SetDither(Signal::DitherLevel(active.compensateVolume, path.known, path.gain));
-            bool toneWanted = ToneWanted(active);
-            tone.SetGate(toneWanted);
+            RestPolicy::ToneCycle cycle(active.toneMs, active.toneEveryMs);
+            bool toneWanted = false;
+            bool toneOn = false;
+            tone.SetGate(false);
+            const auto updateTone = [&](uint64_t now) {
+                toneWanted = ToneWanted(active);
+                const bool on = cycle.Update(now, toneWanted);
+                if (on == toneOn) return;
+                toneOn = on;
+                tone.SetGate(on, !toneWanted);
+                if (active.levelPercent == 0) return;
+                LogEvent("keepalive_tone", on ? "on=1" : toneWanted ? "on=0 reason=pause" : "on=0 reason=audio");
+            };
+            updateTone(GetTickCount64());
             uint64_t framesWritten = 0;
             unsigned underruns = 0;
             bool started = false;
@@ -264,12 +276,7 @@ struct KeepAliveStream::Impl {
                     tone.SetTarget(Signal::CompensatedLevel(requested, active.compensateVolume,
                                                             path.known, path.gain));
                     tone.SetDither(Signal::DitherLevel(active.compensateVolume, path.known, path.gain));
-                    const bool wanted = ToneWanted(active);
-                    if (wanted != toneWanted) {
-                        toneWanted = wanted;
-                        tone.SetGate(wanted);
-                        LogEvent("keepalive_tone", std::string("on=") + (wanted ? "1" : "0"));
-                    }
+                    updateTone(now);
                 }
                 failure = write(0);
                 if (FAILED(failure)) break;
@@ -311,6 +318,8 @@ struct KeepAliveStream::Impl {
                 snapshot.pathGainKnown = path.known;
                 snapshot.pathGain = path.gain;
                 snapshot.toneWanted = toneWanted;
+                snapshot.toneOn = toneOn && active.levelPercent != 0;
+                snapshot.nextToneTickMs = cycle.Next();
                 snapshot.digitalLevel = tone.Level();
                 snapshot.limited = Signal::CompensationLimited(requested, active.compensateVolume,
                                                                path.known, path.gain);
@@ -442,7 +451,8 @@ void KeepAliveStream::Configure(const KeepAliveConfig& config) {
         const KeepAliveConfig& old = state.config;
         if (old.endpointId == config.endpointId && old.enabled == config.enabled &&
             old.frequencyHz == config.frequencyHz && old.levelPercent == config.levelPercent &&
-            old.compensateVolume == config.compensateVolume && old.program == config.program) return;
+            old.compensateVolume == config.compensateVolume && old.program == config.program &&
+            old.toneMs == config.toneMs && old.toneEveryMs == config.toneEveryMs) return;
         state.config = config;
         ++state.revision;
     }

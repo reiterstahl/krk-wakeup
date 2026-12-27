@@ -20,6 +20,12 @@ constexpr uint64_t kUsefulMs = 2500;
 // The tone steps aside this long after any audible sample, so the start of a
 // song is not mixed with it.
 constexpr uint64_t kYieldMs = 5000;
+// While the speakers rest the tone plays for a while and then pauses: standby
+// only needs to notice a signal now and then, so there is no reason to play it
+// all the time. How often the GoAux need it is not published.
+// TODO(calibrar): revisit with the reports from the real speakers.
+constexpr uint64_t kToneMs = 20000;
+constexpr uint64_t kToneEveryMs = 120000;
 // A late reading must not count as a long stretch of audio.
 constexpr uint64_t kMaxSampleMs = 250;
 
@@ -46,6 +52,38 @@ inline bool Resting(uint64_t now, uint64_t lastUseful) {
 inline bool ToneWanted(uint64_t now, uint64_t lastAudible, uint64_t lastUseful) {
     return Resting(now, lastUseful) && !Within(now, lastAudible, kYieldMs);
 }
+
+// Splits the time in which the tone is wanted into tone and pause. A tone cut
+// short by other audio does not count: it starts over as soon as there is room,
+// so a badly timed notification cannot lengthen the pause.
+class ToneCycle {
+public:
+    // `everyMs` counts from one start to the next. With 0 the tone never pauses.
+    ToneCycle(uint64_t toneMs, uint64_t everyMs) : tone_(toneMs), every_(everyMs) {}
+    bool Update(uint64_t now, bool wanted) {
+        if (!wanted) {
+            if (on_) next_ = now;
+            on_ = false;
+        } else if (!on_) {
+            if (now >= next_) {
+                on_ = true;
+                since_ = now;
+            }
+        } else if (every_ > tone_ && now - since_ >= tone_) {
+            on_ = false;
+            next_ = since_ + every_;
+        }
+        return on_;
+    }
+    // When the next tone is due, while there is none.
+    uint64_t Next() const { return next_; }
+private:
+    uint64_t tone_;
+    uint64_t every_;
+    uint64_t since_ = 0;
+    uint64_t next_ = 0;
+    bool on_ = false;
+};
 
 // Turns meter readings of other applications into the two times above.
 class PresenceDetector {

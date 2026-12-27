@@ -514,7 +514,8 @@ std::string KeepAliveSummary(const KeepAliveSnapshot& keep, uint64_t tick) {
         " keepalive_hr=" + error +
         " keepalive_running_ms=" + (running ? std::to_string(tick - keep.runningSinceTickMs) : "0") +
         " keepalive_played_ms=" + (keep.playedKnown ? std::to_string(keep.playedMs) : "unknown") +
-        " keepalive_tone=" + std::to_string(keep.toneWanted) +
+        " keepalive_tone=" + std::to_string(keep.toneOn) +
+        " keepalive_tone_wanted=" + std::to_string(keep.toneWanted) +
         " keepalive_digital_level_pct=" + std::to_string(keep.digitalLevel * 100) +
         " keepalive_path_gain=" + (keep.pathGainKnown ? std::to_string(keep.pathGain) : "unknown") +
         " keepalive_limited=" + std::to_string(keep.limited) +
@@ -526,30 +527,32 @@ std::string KeepAliveSummary(const KeepAliveSnapshot& keep, uint64_t tick) {
 // The applied state in words, so it can be checked without opening a log.
 std::wstring KeepAliveText(const KeepAliveSnapshot& keep) {
     if (g_config.endpointId.empty()) return L"";
-    if (!g_config.keepAlive) return L"Señal continua: desactivada";
-    if (!g_config.enabled) return L"Señal continua: en pausa";
+    if (!g_config.keepAlive) return L"Señal en reposo: desactivada";
+    if (!g_config.enabled) return L"Señal en reposo: en pausa";
     switch (keep.state) {
     case KeepAliveState::Running: {
-        if (keep.levelPercent == 0) return L"Señal continua: sin tono (nivel 0 %)";
-        if (!keep.toneWanted) return L"Señal continua: sin tono, hay audio sonando";
-        std::wstring text = L"Señal continua: tono de " + std::to_wstring(keep.frequencyHz) + L" Hz al " +
+        if (keep.levelPercent == 0) return L"Señal en reposo: sin tono (nivel 0 %)";
+        if (!keep.toneWanted) return L"Señal en reposo: sin tono, hay audio sonando";
+        if (keep.limited) return L"Señal en reposo: débil, sube el volumen de Windows";
+        if (keep.toneOn) return L"Señal en reposo: tono de " + std::to_wstring(keep.frequencyHz) + L" Hz al " +
             std::to_wstring(keep.levelPercent) + L" %";
-        if (keep.limited) text += L" · sube el volumen de Windows";
-        return text;
+        const uint64_t now = GetTickCount64();
+        return L"Señal en reposo: próximo tono en " + FormatTime(static_cast<unsigned>(
+            keep.nextToneTickMs > now ? (keep.nextToneTickMs - now + 999) / 1000 : 0));
     }
-    case KeepAliveState::Muted: return L"Señal continua: silenciada en Windows";
-    case KeepAliveState::Unavailable: return L"Señal continua: salida no disponible";
-    case KeepAliveState::InUse: return L"Señal continua: salida en uso exclusivo";
-    case KeepAliveState::Stalled: return L"Señal continua: sin respuesta, reintentando";
+    case KeepAliveState::Muted: return L"Señal en reposo: silenciada en Windows";
+    case KeepAliveState::Unavailable: return L"Señal en reposo: salida no disponible";
+    case KeepAliveState::InUse: return L"Señal en reposo: salida en uso exclusivo";
+    case KeepAliveState::Stalled: return L"Señal en reposo: sin respuesta, reintentando";
     case KeepAliveState::Error: {
         wchar_t text[64];
-        swprintf_s(text, L"Señal continua: error 0x%08lX", static_cast<unsigned long>(keep.error));
+        swprintf_s(text, L"Señal en reposo: error 0x%08lX", static_cast<unsigned long>(keep.error));
         return text;
     }
-    case KeepAliveState::Connecting: return L"Señal continua: conectando…";
+    case KeepAliveState::Connecting: return L"Señal en reposo: conectando…";
     case KeepAliveState::Off: break;
     }
-    return L"Señal continua: detenida";
+    return L"Señal en reposo: detenida";
 }
 
 void UpdateStatus() {
@@ -772,7 +775,7 @@ void PaintWindow(HWND window) {
         label(L"Duración del pulso (ms)", {18, 484, 285, 516}, g_fontBody, text);
         label(L"Frecuencia del pulso (Hz)", {18, 522, 285, 554}, g_fontBody, text);
         label(L"Nivel del pulso (%)", {18, 560, 285, 592}, g_fontBody, text);
-        label(L"Señal continua", {18, 598, 300, 630}, g_fontBody, text);
+        label(L"Señal en reposo", {18, 598, 300, 630}, g_fontBody, text);
         label(L"Frecuencia del tono (Hz)", {18, 636, 285, 668}, g_fontBody, text);
         label(L"Nivel del tono (%)", {18, 674, 285, 706}, g_fontBody, text);
         label(L"Iniciar con Windows", {18, 714, 300, 746}, g_fontBody, text);

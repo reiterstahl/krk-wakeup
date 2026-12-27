@@ -105,6 +105,44 @@ int main() {
         for (int sample = 0; sample < 4; ++sample) late.Add(tick += 2000, 0.5, 0.01, audio);
         Check(resting(), "A few late readings must not count as continuous audio");
     }
+    {
+        // An hour of rest: how much tone, and the longest time without it.
+        using namespace RestPolicy;
+        constexpr uint64_t step = 50;
+        ToneCycle cycle(kToneMs, kToneEveryMs);
+        uint64_t tick = 1000000, sounding = 0, silent = 0, longest = 0;
+        const auto run = [&](uint64_t milliseconds, bool wanted) {
+            bool on = false;
+            for (const uint64_t end = tick + milliseconds; tick < end; tick += step) {
+                on = cycle.Update(tick, wanted);
+                if (on) { sounding += step; silent = 0; }
+                else { silent += step; longest = std::max(longest, silent); }
+            }
+            return on;
+        };
+        Check(cycle.Update(tick, true), "The rest must begin with a tone");
+        run(3600000, true);
+        Check(sounding >= 600000 && sounding <= 602000, "The tone must play 20 s out of every 2 minutes");
+        Check(longest <= kToneEveryMs - kToneMs, "The pause must never exceed 100 seconds");
+        // The hour ends where a tone is due. A notification cuts it short.
+        Check(run(5000, true), "A new tone must start every two minutes");
+        Check(!run(5000, false), "Other audio must cut the tone short");
+        sounding = 0;
+        Check(run(19000, true) && sounding == 19000, "A tone cut short must start over, whole");
+        Check(!run(3000, true), "The repeated tone must also end");
+        const uint64_t due = cycle.Next();
+        run(5000, false);
+        Check(cycle.Next() == due, "A sound during the pause must not move the next tone");
+        run(300000, false);
+        Check(run(step, true), "After music the tone must start at once");
+        tick += 3600000;  // The audio call stalls or the computer sleeps.
+        run(2 * step, true);
+        Check(run(step, true), "A tone must follow a long stall at once");
+        ToneCycle constant(kToneMs, 0);
+        bool always = true;
+        for (uint64_t now = 0; now < 600000; now += step) always = constant.Update(now, true) && always;
+        Check(always, "Without a period the tone must not pause");
+    }
     // Signal shape and volume compensation.
     using namespace Signal;
     Check(CompensatedLevel(0.02, true, true, 1.0) == 0.02, "Full volume needs no compensation");
@@ -211,6 +249,16 @@ int main() {
     gated.SetGate(true);
     for (int frame = 0; frame < 48000 * 4; ++frame) gated.Next();
     Check(gated.Level() > 0.199, "The tone must return to its level after other audio stops");
+    gated.SetGate(false, false);
+    previous = gated.Next();
+    jump = 0;
+    for (int frame = 0; frame < 48000 * 3; ++frame) {
+        if (frame == 4800) Check(gated.Level() > 0.13, "A pause must fade more slowly than a sound silences the tone");
+        const double value = gated.Next();
+        jump = std::max(jump, std::abs(value - previous));
+        previous = value;
+    }
+    Check(jump < 0.001 && gated.Level() < 1e-4, "A pause must end in silence without a click");
     Format pcm16{false, 16, 2, 4, 48000};
     uint8_t frameBytes[4] = {};
     WriteFrame(frameBytes, pcm16, 0.5);

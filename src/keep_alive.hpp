@@ -8,15 +8,15 @@
 #include <memory>
 #include <string>
 
-// A stream that stays open on the saved output. While the speakers rest it plays
-// a tone low enough in frequency and level to go unheard on small monitors;
-// while another application is playing, the stream stays open and silent.
+// A stream that stays open on the saved output. While the speakers rest it plays,
+// every couple of minutes, a few seconds of a tone far below what small monitors
+// reproduce well. The rest of the time, and while another application is
+// playing, the stream stays open and silent.
 //
 // It exists because of how the hardware behaves. With no stream open, Windows
 // stops feeding a USB DAC and the DAC mutes its output; the next short pulse
 // then lands on a device that is still waking up. While this stream runs the
-// DAC never idles, and resting speakers receive signal all the time rather
-// than for a few seconds every few minutes.
+// DAC never idles, so each tone reaches the speakers whole.
 //
 // Windows treats an open audio stream as a reason to keep the computer awake:
 // automatic sleep does not start while this is running. Turning the display
@@ -29,7 +29,10 @@ struct KeepAliveConfig {
     // 0 keeps the DAC running with inaudible dither only.
     unsigned levelPercent = 2;
     bool compensateVolume = true;
-    // Audio from other applications. Without it the tone never stops.
+    // Length of each tone and time from one start to the next; 0 never pauses.
+    uint64_t toneMs = RestPolicy::kToneMs;
+    uint64_t toneEveryMs = RestPolicy::kToneEveryMs;
+    // Audio from other applications. Without it nothing makes the tone wait.
     std::shared_ptr<const RestPolicy::ProgramAudio> program;
 };
 
@@ -65,6 +68,10 @@ struct KeepAliveSnapshot {
     double pathGain = 1.0;
     // False while the tone steps aside for another application's audio.
     bool toneWanted = true;
+    // True while the tone plays; otherwise, when wanted, the next one is due at
+    // nextToneTickMs.
+    bool toneOn = false;
+    uint64_t nextToneTickMs = 0;
     // Level written to Windows, 0..1, after volume compensation.
     double digitalLevel = 0.0;
     // The compensation hit its cap: the signal leaving Windows is weaker than
