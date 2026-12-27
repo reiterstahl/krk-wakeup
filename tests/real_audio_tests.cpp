@@ -258,27 +258,36 @@ int main(int argc, char** argv) {
     DeleteFileW(other.c_str());
 
     // 7. At rest the tone comes and goes by itself while the stream stays open.
+    // Stop first, so that nothing measured here belongs to the previous stream.
+    config.enabled = false;
+    stream.Configure(config);
+    Check(WaitFor([&] { return stream.Snapshot().state == KeepAliveState::Off; }, 3000), "stop before the cycle");
+    Check(!stream.Snapshot().toneOn && stream.Snapshot().digitalLevel == 0.0, "a stopped stream must not report a tone");
+    config.enabled = true;
     config.program = nullptr;
     config.toneMs = 5000;
-    config.toneEveryMs = 10000;
+    config.toneEveryMs = 9000;
     stream.Configure(config);
-    for (int round = 0; round < 2; ++round) {
-        Check(WaitFor([&] { return stream.Snapshot().digitalLevel > 0.0195; }, 9000), "each tone must reach its level");
+    const auto toneReachesOutput = [&](const char* which) {
+        const bool reached = WaitFor([&] { return stream.Snapshot().digitalLevel > 0.0195; }, 9000);
         peak = PeakDuring(meter.Get(), [] { Sleep(500); });
-        Check(peak > 0.014f && peak < 0.026f, "each tone must reach the output");
-        Check(WaitFor([&] { return stream.Snapshot().digitalLevel < 0.0002; }, 7000), "each tone must end");
-        const KeepAliveSnapshot pause = stream.Snapshot();
-        Sleep(300);
-        const float silence = PeakDuring(meter.Get(), [] { Sleep(1000); });
-        const KeepAliveSnapshot later = stream.Snapshot();
-        std::cout << "tone " << peak << ", pause " << silence << ", next_in_ms="
-                  << static_cast<int64_t>(pause.nextToneTickMs - GetTickCount64()) << '\n';
-        Check(silence < 0.0005f, "the pause must be silent");
-        Check(pause.toneWanted && !pause.toneOn && pause.nextToneTickMs > GetTickCount64(),
-              "the pause must announce the next tone");
-        Check(later.state == KeepAliveState::Running && later.playedMs >= pause.playedMs + 500 &&
-              later.connections == pause.connections, "the stream must go on during the pause");
-    }
+        std::cout << which << " tone: reached=" << reached << " peak=" << peak << '\n';
+        Check(reached && peak > 0.014f && peak < 0.026f, "each tone must reach the output");
+    };
+    toneReachesOutput("first");
+    Check(WaitFor([&] { return stream.Snapshot().digitalLevel < 0.0002; }, 7000), "the tone must end");
+    const KeepAliveSnapshot pause = stream.Snapshot();
+    const int64_t nextIn = static_cast<int64_t>(pause.nextToneTickMs - GetTickCount64());
+    Sleep(200);
+    peak = PeakDuring(meter.Get(), [] { Sleep(1000); });
+    const KeepAliveSnapshot later = stream.Snapshot();
+    std::cout << "pause: peak=" << peak << " next_in_ms=" << nextIn << '\n';
+    Check(peak < 0.0005f, "the pause must be silent");
+    Check(pause.toneWanted && !pause.toneOn && nextIn > 0 && nextIn < 4000, "the pause must announce the next tone");
+    Check(later.state == KeepAliveState::Running && later.playedMs >= pause.playedMs + 500 &&
+          later.connections == pause.connections, "the stream must go on during the pause");
+    toneReachesOutput("second");
+    Check(stream.Snapshot().connections == pause.connections, "the second tone must use the same stream");
 
     config.enabled = false;
     stream.Configure(config);

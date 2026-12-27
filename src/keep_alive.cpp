@@ -122,6 +122,7 @@ struct KeepAliveStream::Impl {
                 snapshot.error = hr;
                 snapshot.runningSinceTickMs = 0;
                 snapshot.digitalLevel = 0.0;
+                snapshot.toneOn = false;
                 snapshot.limited = false;
                 snapshot.playedKnown = false;
                 ++snapshot.failures;
@@ -362,6 +363,7 @@ struct KeepAliveStream::Impl {
                         snapshot.error = S_OK;
                         snapshot.runningSinceTickMs = 0;
                         snapshot.digitalLevel = 0.0;
+                        snapshot.toneOn = false;
                         snapshot.limited = false;
                         snapshot.playedKnown = false;
                         if (lastLogged != "state=off") {
@@ -378,6 +380,9 @@ struct KeepAliveStream::Impl {
                     snapshot.state = KeepAliveState::Connecting;
                     snapshot.stage = "keepalive_connecting";
                     snapshot.error = S_OK;
+                    // Nothing sounds yet: do not report the previous stream.
+                    snapshot.digitalLevel = 0.0;
+                    snapshot.toneOn = false;
                     snapshot.attemptStartedTickMs = GetTickCount64();
                     snapshot.lastProgressTickMs = snapshot.attemptStartedTickMs;
                 }
@@ -502,6 +507,7 @@ KeepAliveSnapshot KeepAliveStream::Snapshot() {
         snapshot.stage = "keepalive_stalled";
         snapshot.error = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         snapshot.digitalLevel = 0.0;
+        snapshot.toneOn = false;
         if (silent >= kReplaceThreadAfterMs) {
             // The call may never return. Leave that thread behind and start
             // over; pulses keep going through their own isolated process.
