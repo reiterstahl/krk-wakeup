@@ -58,7 +58,7 @@ Qué hace ahora:
 - **Sin aplazamientos.** Ningún sonido cancela un pulso. Solo el audio sostenido de otra app, medido después del volumen y al menos tan fuerte como el pulso, permite usar el intervalo configurado en lugar de los 5 minutos.
 - **Sin atenuación por llamadas.** La app pide a Windows que no le baje el volumen cuando hay una llamada en curso.
 
-La ventana muestra el estado aplicado en la segunda línea: «Señal en reposo: tono de 20 Hz al 2 %», «próximo tono en 01:15», «sin tono, hay audio sonando», o por qué no está activa (salida no disponible, en uso exclusivo, silenciada en Windows). Si aparece «débil, sube el volumen de Windows», el volumen es tan bajo que la compensación llegó a su tope.
+La ventana muestra el estado aplicado en la segunda línea: «Señal en reposo: tono de 20 Hz al 2 %», «próximo tono en 01:15», «sin tono, hay audio sonando», o por qué no está activa (salida no disponible, en uso exclusivo, silenciada en Windows). Si aparece «Señal débil: sube el volumen de Windows», el volumen es tan bajo que la compensación llegó a su tope.
 
 Dos cosas a saber. Windows trata un stream abierto como motivo para **no suspender el equipo por inactividad**; apagar la pantalla no se ve afectado. Y si los parlantes se apagan igual, pulsa **Se apagaron** para guardar el registro y sube el nivel del tono (3–4 %) y después su frecuencia (30–40 Hz), de uno en uno.
 

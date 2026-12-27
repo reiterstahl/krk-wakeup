@@ -58,7 +58,7 @@ What it does now:
 - **No deferral.** No sound cancels a pulse. Only sustained audio from another app, measured after the volume and at least as strong as the pulse, allows the configured interval instead of five minutes.
 - **No call ducking.** The app asks Windows not to lower its volume while a call is in progress.
 
-The window's second status line shows the applied state: "Señal en reposo: tono de 20 Hz al 2 %", "próximo tono en 01:15" (next tone in 01:15), "sin tono, hay audio sonando" (no tone, audio is playing), or why it is not active (output unavailable, in exclusive use, muted in Windows). "débil, sube el volumen de Windows" means the volume is so low that the compensation reached its cap.
+The window's second status line shows the applied state: "Señal en reposo: tono de 20 Hz al 2 %", "próximo tono en 01:15" (next tone in 01:15), "sin tono, hay audio sonando" (no tone, audio is playing), or why it is not active (output unavailable, in exclusive use, muted in Windows). "Señal débil: sube el volumen de Windows" means the volume is so low that the compensation reached its cap.
 
 Two things to know. Windows treats an open stream as a reason **not to sleep the computer when idle**; turning the display off is unaffected. And if the speakers still turn off, click **Se apagaron** to save the log, then raise the tone level (3–4 %) and after that its frequency (30–40 Hz), one at a time.
 

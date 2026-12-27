@@ -533,7 +533,7 @@ std::wstring KeepAliveText(const KeepAliveSnapshot& keep) {
     case KeepAliveState::Running: {
         if (keep.levelPercent == 0) return L"Señal en reposo: sin tono (nivel 0 %)";
         if (!keep.toneWanted) return L"Señal en reposo: sin tono, hay audio sonando";
-        if (keep.limited) return L"Señal en reposo: débil, sube el volumen de Windows";
+        if (keep.limited) return L"Señal débil: sube el volumen de Windows";
         if (keep.toneOn) return L"Señal en reposo: tono de " + std::to_wstring(keep.frequencyHz) + L" Hz al " +
             std::to_wstring(keep.levelPercent) + L" %";
         const uint64_t now = GetTickCount64();
