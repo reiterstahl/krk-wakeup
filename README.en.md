@@ -18,7 +18,7 @@
 
 **KRK Wakeup** is a small Windows utility that sends a short audio signal to an output you choose. It was created to prevent KRK GoAux 3 speakers connected over RCA to an SMSL SU-1 from entering standby during long pauses.
 
-> **Status:** v0.4.2 is published in [Releases](https://github.com/reiterstahl/krk-wakeup/releases). In the physical test the GoAux stopped going to standby, both with the continuous tone and with the **continuous level at 0 %** (stream kept open in silence plus 80 Hz, 3000 ms, 1 % pulses every 15 minutes). v0.4.1 also softens the start and stop of the continuous tone. It adds a **continuous signal** (20 Hz at 2 %) on a stream that stays open, so the DAC no longer idles between pulses; pulses wait for an idle DAC to wake, offset the Windows volume, and are no longer deferred by observed audio.
+> **Status:** v0.5.0 is on `main`, **under physical test**; the latest published version in [Releases](https://github.com/reiterstahl/krk-wakeup/releases) is v0.4.2. With v0.4.2 the GoAux still went to standby now and then while the computer rested. v0.5.0 adds a **rest mode**: when no other app is playing on the output, the signal is continuous and reaches its level even at a low Windows volume.
 
 <p align="center">
   <img src="assets/banner.svg" alt="KRK Wakeup: a short signal to keep your speakers ready" width="100%">
@@ -51,28 +51,28 @@ Earlier versions sent a one-second pulse every few minutes and closed the stream
 
 What it does now:
 
-- **Continuous signal** (**Señal continua**). While active, the app keeps a stream open on the saved output so the DAC never idles. Since v0.4.2 it defaults to **level 0 %**: the stream carries only inaudible noise, no tone, and does not show on audio visualizers; this is the setup that worked in the physical test. **Más ajustes** has the on/off switch, frequency, and level. A level above 0 adds a continuous tone (for example 20 Hz at 2 %, the default in v0.4.0 and v0.4.1).
+- **Continuous signal with rest mode (v0.5.0)** (**Señal continua**). While active, the app keeps a stream open on the saved output so the DAC never idles. After **2 minutes without audio from other apps** it plays a **20 Hz tone at 2 %**, inaudible on 3-inch speakers; when something plays, the tone stops within a second or two. A single sound, such as a notification, only silences it for 5 seconds. **Más ajustes** has the on/off switch, frequency, and level. At level 0 the stream stays open with no tone.
 - **Gentle start and stop (v0.4.1).** When the stream opens, the tone waits 2 s in silence and then fades in; on pause or exit it fades out over 0.3 s. In v0.4.0 the tone came in while the DAC was still opening and was cut in 5 ms on close, which could be heard as a thump.
-- **Pulses with a lead-in.** If nothing is playing on the output, the pulse is preceded by 1.5 s of inaudible lead-in so the DAC wakes before the tone. With the continuous signal on, it is not needed and the pulse plays at once.
-- **Volume compensation.** The digital level rises to offset the Windows volume and the app's volume in the mixer, by at most 10 times and never above 50 % digital. When the volume goes up, the level drops within a few hundredths of a second. Disable it with `CompensateVolume=0` in `settings.ini`. **Probar tono** is not compensated.
-- **No deferral.** Pulses always go out on time.
+- **Pulses with a lead-in.** Every pulse is preceded by 1.5 s of inaudible lead-in so the DAC wakes before the tone, even with the continuous signal on: an open stream may be carrying silence.
+- **Volume compensation.** The digital level rises to offset the Windows volume and the app's volume in the mixer, by at most 30 times and never above 50 % digital; that covers Windows volumes from about 15 %. Below that, the window warns "Pulso débil: sube el volumen". When the volume goes up, the level drops within a fraction of a second. Disable it with `CompensateVolume=0` in `settings.ini`. **Probar tono** is not compensated, nor are pulses sent while another app is playing.
+- **No deferral.** No sound cancels a pulse. Only sustained audio from another app, measured after the volume and at least as strong as the pulse, allows the configured interval instead of five minutes.
 - **No call ducking.** The app asks Windows not to lower its volume while a call is in progress.
 
-The window's second status line shows the applied state: "Señal continua: activa · 20 Hz · 2 %", or why it is not active (output unavailable, in exclusive use, muted in Windows). "sube el volumen de Windows" means the volume is so low that the compensation reached its cap.
+The window's second status line shows the applied state: "Señal continua: tono de 20 Hz al 2 %", "sin tono, hay audio sonando" (no tone, audio is playing), or why it is not active (output unavailable, in exclusive use, muted in Windows). "sube el volumen de Windows" means the volume is so low that the compensation reached its cap.
 
-Two things to know. Windows treats an open stream as a reason **not to sleep the computer when idle**; turning the display off is unaffected. And if speakers on another setup still turn off, raise the continuous level first (for example to 2 %) and then the frequency (for example 30–40 Hz), one at a time.
+Two things to know. Windows treats an open stream as a reason **not to sleep the computer when idle**; turning the display off is unaffected. And if the speakers still turn off, click **Se apagaron** to save the log, then raise the tone level (3–4 %) and after that its frequency (30–40 Hz), one at a time.
 
 ## Intervals and protection mode
 
-- **Screen on, session unlocked, saved DAC used as the default output:** retains **Intervalo normal**.
-- **Headphones or another default output, locked session, off or dim display:** uses the shorter of the normal interval and **five minutes**.
-- **Unknown or stale default-output/display information:** also activates protection. Normal intervals shorter than five minutes remain unchanged.
+- **Another app playing through the DAC, screen on, session unlocked, DAC as the default output:** uses **Intervalo con audio** (interval with audio).
+- **Nothing playing through the DAC for 2 minutes, headphones or another default output, locked session, off or dim display:** uses the shorter of that interval and **five minutes**.
+- **Unknown or stale display, default-output, or other-app audio information:** also uses five minutes. Shorter intervals remain unchanged.
 
 The default route is checked roughly once per second with [GetDefaultAudioEndpoint](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdefaultaudioendpoint), for the console and multimedia roles. Either role pointing elsewhere activates protection. This only affects timing: **pulses still target the saved SMSL output**. The scheduler checks routing independently of the window timer.
 
-Entering or leaving protection recalculates the deadline from the last pulse instead of starting a new full wait. An overdue pulse is sent on reevaluation. The window shows **protección: 05:00**, or your shorter interval. Audio errors still retry every five seconds.
+Entering or leaving protection recalculates the deadline from the last pulse instead of starting a new full wait. An overdue pulse is sent on reevaluation. The window shows **pulso cada 05:00** (pulse every 05:00), or your shorter interval. Audio errors still retry every five seconds.
 
-Since v0.4.0 observed audio no longer defers pulses in any mode: the meter reads before the Windows volume and cannot tell a brief notification from signal the speakers noticed. **Probar tono** and **Probar pulso** remain available while paused. Display changes use [Windows session notifications](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids); session lock activates protection even if no display notification arrives.
+Audio from other apps is measured per Windows session, excluding this app's own signal, and after the volume: a notification or a nearly silent video does not replace the signal. If the reading fails or stalls, the signal returns by itself. **Probar tono** and **Probar pulso** remain available while paused. Display changes use [Windows session notifications](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids); session lock activates protection even if no display notification arrives.
 
 The utility aims to **prevent** standby; it is not considered able to turn the KRK speakers back on after they shut down.
 
@@ -101,10 +101,10 @@ The initial target setup is **Windows 11 x64 → USB → SMSL SU-1 → RCA → K
 1. Open [Releases](https://github.com/reiterstahl/krk-wakeup/releases), download **`krk-wakeup-v0.4.2-windows-x64.zip`** from **v0.4.2**, and extract its contents to a stable folder. It includes `krk-wakeup.exe`, the license, and documentation. Development builds remain available in [Windows build](https://github.com/reiterstahl/krk-wakeup/actions/workflows/windows.yml).
 2. If an older version is running, choose **Salir** (Exit) from its notification area menu before replacing the `.exe`. Your settings will remain in place. Run the new version manually once: if startup was enabled, it will update the registered path to this executable.
 3. Open the app and select the playback output corresponding to the **SMSL SU-1**. You can compare its name with **Settings → System → Sound** in Windows.
-4. Set the GoAux speakers to a comfortable volume, then click **Probar tono** (Test tone). It plays for three seconds at 440 Hz and 5% digital level only through the selected output, even if the app is paused. Confirm that you hear it on the GoAux and nowhere else. Next, click **Probar pulso** (Test pulse): it uses the configured automatic signal, initially **80 Hz**, **3000 ms**, and **1%** digital level, with a 15:00 normal interval and a 25:00 estimated standby. Change these values under **Más ajustes** (More settings) if the signal is annoying or fails to prevent standby.
+4. Set the GoAux speakers to a comfortable volume, then click **Probar tono** (Test tone). It plays for three seconds at 440 Hz and 5% digital level only through the selected output, even if the app is paused. Confirm that you hear it on the GoAux and nowhere else. Next, click **Probar pulso** (Test pulse): it uses the configured automatic signal, initially **80 Hz**, **3000 ms**, and **1%** digital level, with a 15:00 interval with audio and a 25:00 estimated standby. Change these values under **Más ajustes** (More settings) if the signal is annoying or fails to prevent standby.
 5. Save your settings. Switch the Windows default output to Bluetooth headphones and confirm the test still plays only through the DAC. Then leave the GoAux without other audio for longer than their usual standby time and check whether they remain active.
 
-Time fields use `mm:ss`. **Reposo estimado** (Estimated standby) is a calibration reference; it does not change the KRK speakers' internal timer. **Intervalo normal** controls the base deadline in normal mode; protection caps it at five minutes without meter-based deferral. The app warns you if the interval equals or exceeds the estimated standby time.
+Time fields use `mm:ss`. **Reposo estimado** (Estimated standby) is a calibration reference; it does not change the KRK speakers' internal timer. **Intervalo con audio** applies while another app plays through the DAC; at rest the maximum is five minutes. The app warns you if the interval equals or exceeds the estimated standby time.
 
 **Frecuencia** (Frequency) accepts **10 to 15000 Hz**. To try a low frequency, use **Probar pulso** (Test pulse), which plays your configured settings. **Probar tono** (Test tone) remains the fixed audible test at 440 Hz. Low frequencies are experimental: their effectiveness at preventing standby still needs to be checked on the GoAux.
 
@@ -113,6 +113,8 @@ A **20-minute** interval did not prevent standby in the tested GoAux; **18 minut
 **Locking Windows with Win + L** leaves the utility running while the computer remains awake. If Windows enters sleep or hibernation, desktop processes pause and the app requests a new pulse on resume if it is enabled and has a selected output. See [Microsoft's sleep documentation](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/integrating-apps-with-modern-standby).
 
 ## Opt-in diagnostics and last activity
+
+**If the speakers turn off**, click **Se apagaron** ("they turned off") in the window or the tray menu as soon as you notice. The app remembers roughly the last day of events in memory, even with diagnostics off; this saves them to `krk-apagado-<date>-<time>.log` and opens the folder. They are lost when the app closes.
 
 Right-click the notification area icon and choose **Activar diagnóstico** (Enable diagnostics). The choice is saved immediately and persists across launches. **Desactivar diagnóstico** stops writes. Diagnostics start off, including when upgrading from v0.1.3. The window’s activity counter continues in memory while file logging is off.
 
@@ -127,7 +129,8 @@ Right-click the notification area icon and choose **Activar diagnóstico** (Enab
 | `display_state`, `session_lock`, `power_suspend`, `power_resume` | Screen, session lock, and actual sleep/resume events. |
 | `screen_policy`, `lock_policy`, `output_policy`, `protection`, `effective_interval_s` | Display, lock, and route changes; protection state and effective interval. |
 | `default_output_known`, `selected_is_default` | Whether routing was readable and matches the saved output. Device identifiers are not logged. |
-| `keepalive_state`, `keepalive_played_ms`, `keepalive_digital_level_pct`, `keepalive_path_gain`, `keepalive_underruns` | Continuous-signal state, audio Windows consumed, digital level after compensation, Windows volume gain, and dropouts. `stage=complete_cold` on `pulse_ok` means the pulse carried a lead-in for an idle DAC. |
+| `resting`, `program_peak_pct`, `program_audible_age_ms`, `program_useful_age_ms` | Whether the speakers are resting, and the level and age of audio from other apps after the Windows volume. |
+| `keepalive_state`, `keepalive_tone`, `keepalive_played_ms`, `keepalive_digital_level_pct`, `keepalive_path_gain`, `keepalive_underruns` | Continuous-signal state, whether the tone is playing, audio Windows consumed, digital level after compensation, Windows volume gain, and dropouts. `weak=1` on `pulse_ok` means a pulse below the requested level. |
 | `heartbeat` | A 30-second summary of audio, screen state, effective interval, and worker state. |
 
 The window shows **Audio observado hace mm:ss** (Audio observed mm:ss ago). The saved output’s meter is sampled every 100 ms without opening a playback stream or recording audio. History starts when the app opens and resets when the selected output changes. With the continuous signal on, the counter stays near 00:00: the meter is seeing that signal.
@@ -140,7 +143,7 @@ Reports store timing, state, and level metadata, not audio, computer names, exec
 
 Playback now runs in a hidden, bounded copy of the same executable. A blocked driver call reaches a global deadline of pulse duration plus 10 seconds; the helper is terminated and the app retries. Initial buffer loading, drain verification, and start-to-start intervals are retained. Last-pulse history resets on output changes; pause, exit, and signal changes cancel old attempts.
 
-The [v0.4.0 review](docs/REVIEW-2026-11-14.md) explains the continuous signal and how it was verified. The [v0.3.1 review](docs/REVIEW-2026-11-03.md) covers the headphones correction and tests; the [earlier review](docs/REVIEW-2026-10-18.md) covers audio isolation and diagnostics (Spanish). The never-returning audio call test uses a simulated renderer; physical SMSL SU-1 testing with the screen off remains necessary.
+The [v0.5.0 review](docs/REVIEW-2026-12-27.md) explains rest mode and why v0.4.2 failed (Spanish). The [v0.4.0 review](docs/REVIEW-2026-11-14.md) explains the continuous signal and how it was verified. The [v0.3.1 review](docs/REVIEW-2026-11-03.md) covers the headphones correction and tests; the [earlier review](docs/REVIEW-2026-10-18.md) covers audio isolation and diagnostics (Spanish). The never-returning audio call test uses a simulated renderer; physical SMSL SU-1 testing with the screen off remains necessary.
 
 ## Start with Windows
 
